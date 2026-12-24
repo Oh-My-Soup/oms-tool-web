@@ -14,15 +14,14 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::SecretHandleId;
-use oms_provider_support::scrub_error_message;
 use oms_sdk::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 
 use self::{
     adapters::{SearchFencingEpochs, SearchTransport},
-    query::{ParsedSearchQuery, filter_search_results},
+    query::{ParsedSearchQuery, filter_search_citations, filter_search_results},
 };
-use crate::error::WebToolError;
+use crate::error::{WebToolError, scrub_web_error_message};
 
 /// Default maximum search results returned per query.
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 10;
@@ -533,7 +532,8 @@ impl SearchProviderChain {
                 Ok(mut response) => {
                     response.results =
                         filter_search_results(response.results, &parsed, max_results);
-                    response.citations.truncate(max_results);
+                    response.citations =
+                        filter_search_citations(response.citations, &parsed, max_results);
 
                     if !response.has_content() {
                         failures.push(SearchFailureDetail {
@@ -574,7 +574,7 @@ impl SearchProviderChain {
                     failures.push(SearchFailureDetail {
                         provider: adapter.id(),
                         label: adapter.label().to_owned(),
-                        reason: scrub_error_message(&error.to_string()),
+                        reason: scrub_web_error_message(&error.to_string()),
                         status,
                         skipped_cooldown: false,
                     });

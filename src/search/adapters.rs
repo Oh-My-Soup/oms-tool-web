@@ -11,17 +11,14 @@ use oms_contracts::{
     CapabilityEpoch, CredentialScope, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
     SecretHandleId,
 };
-use oms_provider_support::{
-    retry::{parse_retry_after, parse_retry_after_ms},
-    scrub_error_message,
-};
+use oms_provider_support::retry::{parse_retry_after, parse_retry_after_ms};
 use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 use url::Url;
 
 use crate::{
-    error::WebToolError,
-    http::{HttpMethod, SafeHttpClient},
+    error::{WebToolError, scrub_url_for_display, scrub_web_raw_body_excerpt},
+    http::{FetchRedirectPolicy, HttpMethod, SafeHttpClient, redact_headers_for_debug},
     search::SearchRecency,
     ssrf::SsrfGuard,
 };
@@ -89,11 +86,23 @@ impl SecretInjection {
 }
 
 /// Raw HTTP reply normalized across both [`HttpCredentialBroker`] and [`SafeHttpClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SearchHttpReply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for SearchHttpReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_headers = redact_headers_for_debug(&self.headers);
+        formatter
+            .debug_struct("SearchHttpReply")
+            .field("status", &self.status)
+            .field("headers", &safe_headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl SearchHttpReply {
@@ -143,7 +152,7 @@ impl fmt::Debug for SearchTransport {
 }
 
 /// Request payload passed to [`SearchTransport::send`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SearchHttpRequest<'a> {
     pub method: HttpMethod,
     pub url: Url,
@@ -152,6 +161,23 @@ pub struct SearchHttpRequest<'a> {
     pub secret: Option<&'a SecretInjection>,
     pub timeout_ms: u64,
     pub epochs: SearchFencingEpochs,
+}
+
+impl fmt::Debug for SearchHttpRequest<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_headers = redact_headers_for_debug(&self.headers);
+        let safe_url = scrub_url_for_display(self.url.as_str());
+        formatter
+            .debug_struct("SearchHttpRequest")
+            .field("method", &self.method)
+            .field("url", &safe_url)
+            .field("headers", &safe_headers)
+            .field("body_len", &self.body.len())
+            .field("secret", &self.secret)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("epochs", &self.epochs)
+            .finish()
+    }
 }
 
 impl SearchTransport {
@@ -202,8 +228,21 @@ impl SearchTransport {
             epochs,
         } = request;
 
-        // Always enforce SSRF + DNS checks before dispatching (even for custom SearXNG/Firecrawl endpoints).
-        let _validated = self.http.guard().validate_and_resolve(&url).await?;
+        let effective_timeout = Duration::from_millis(timeout_ms.max(1));
+
+        // Always enforce SSRF + DNS checks with a strict timeout before dispatching
+        // (even for custom SearXNG/Firecrawl endpoints).
+        let _validated = tokio::time::timeout(
+            effective_timeout,
+            self.http.guard().validate_and_resolve(&url),
+        )
+        .await
+        .map_err(|_| {
+            WebToolError::TimedOut(format!(
+                "search DNS resolution timed out after {}ms",
+                effective_timeout.as_millis()
+            ))
+        })??;
 
         if let Some(injection) = secret {
             let broker = self.broker.as_ref().ok_or_else(|| {
@@ -243,15 +282,18 @@ impl SearchTransport {
             });
         }
 
+        // Keyless search adapters MUST enforce RedirectPolicy::DenyAll, matching
+        // WebSearchTool::declared_capabilities and the brokered search path (R13).
         let outcome = self
             .http
-            .execute(
+            .execute_with_redirect_policy(
                 method,
                 url,
                 headers,
                 body,
-                Some(Duration::from_millis(timeout_ms)),
+                Some(effective_timeout),
                 Some(MAX_SEARCH_RESPONSE_BYTES),
+                &FetchRedirectPolicy::DenyAll,
             )
             .await?;
 
@@ -264,17 +306,12 @@ impl SearchTransport {
 }
 
 /// Convert a non-2xx search HTTP reply into a credential-scrubbed [`WebToolError::SearchProvider`].
-pub fn http_status_error(
+pub(super) fn http_status_error(
     provider: &str,
     reply: &SearchHttpReply,
     now_unix_ms: u64,
 ) -> WebToolError {
-    let excerpt = scrub_error_message(&String::from_utf8_lossy(
-        reply
-            .body
-            .get(..reply.body.len().min(1024))
-            .unwrap_or(&reply.body),
-    ));
+    let excerpt = scrub_web_raw_body_excerpt(&reply.body);
     let retry_after_ms = reply.retry_after_ms(now_unix_ms);
     WebToolError::search_provider(
         provider,
@@ -285,7 +322,7 @@ pub fn http_status_error(
 }
 
 /// Parse JSON body from a successful search HTTP reply.
-pub fn parse_json_reply(
+pub(super) fn parse_json_reply(
     provider: &str,
     reply: &SearchHttpReply,
 ) -> Result<serde_json::Value, WebToolError> {
@@ -300,7 +337,7 @@ pub fn parse_json_reply(
 }
 
 /// Compute a UTC `YYYY-MM-DD` date string representing `recency` before `now_unix_ms`.
-pub fn recency_start_date_iso(recency: SearchRecency, now_unix_ms: u64) -> String {
+pub(super) fn recency_start_date_iso(recency: SearchRecency, now_unix_ms: u64) -> String {
     let delta_days: u64 = match recency {
         SearchRecency::Day => 1,
         SearchRecency::Week => 7,
@@ -348,7 +385,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 }
 
 /// Validate a configured base URL string at adapter construction time.
-pub fn parse_base_url(raw: &str, provider: &str) -> Result<Url, WebToolError> {
+pub(super) fn parse_base_url(raw: &str, provider: &str) -> Result<Url, WebToolError> {
     let trimmed = raw.trim().trim_end_matches('/');
     let url = Url::parse(trimmed).map_err(|error| {
         WebToolError::InvalidArgument(format!("invalid {provider} base URL `{raw}`: {error}"))

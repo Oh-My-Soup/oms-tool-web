@@ -579,17 +579,18 @@ fn normalize_ietf_rfc(url: &Url, segments: &[&str]) -> Option<SitePlan> {
 }
 
 fn normalize_nvd(url: &Url, segments: &[&str]) -> Option<SitePlan> {
-    if segments.first() != Some(&"vuln") || segments.get(1) != Some(&"detail") {
+    if segments.len() != 3
+        || segments.first() != Some(&"vuln")
+        || segments.get(1) != Some(&"detail")
+    {
         return None;
     }
     let cve_id = (*segments.get(2)?).to_ascii_uppercase();
-    if !cve_id.starts_with("CVE-") {
+    if !is_valid_cve_id(&cve_id) {
         return None;
     }
-    let fetch_url = Url::parse(&format!(
-        "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={cve_id}"
-    ))
-    .ok()?;
+    let mut fetch_url = Url::parse("https://services.nvd.nist.gov/rest/json/cves/2.0").ok()?;
+    fetch_url.query_pairs_mut().append_pair("cveId", &cve_id);
     Some(SitePlan {
         site: SiteKind::Nvd,
         canonical_url: url.clone(),
@@ -598,6 +599,19 @@ fn normalize_nvd(url: &Url, segments: &[&str]) -> Option<SitePlan> {
         renderer: SiteRenderer::NvdCveJson,
         note: format!("Normalized NVD vulnerability page to NVD 2.0 JSON API ({cve_id})"),
     })
+}
+
+fn is_valid_cve_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("CVE-") else {
+        return false;
+    };
+    let Some((year, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && is_ascii_digits(year)
+        && (4..=12).contains(&seq.len())
+        && is_ascii_digits(seq)
 }
 
 fn normalize_osv(url: &Url, segments: &[&str]) -> Option<SitePlan> {
@@ -742,5 +756,30 @@ mod tests {
         assert!(nvd_md.contains("# CVE-2024-3094"));
         assert!(nvd_md.contains("10.0 (CRITICAL)"));
         assert!(nvd_md.contains("Backdoor in xz."));
+    }
+
+    #[test]
+    fn normalize_nvd_rejects_malformed_cve_ids_and_query_injection() {
+        for malicious in [
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-3094&resultsPerPage=2000",
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-3094%26keywordSearch=test",
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-123",
+            "https://nvd.nist.gov/vuln/detail/CVE-abcd-1234",
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-3094/extra",
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-3094-extra",
+        ] {
+            let parsed = Url::parse(malicious).unwrap();
+            assert!(
+                normalize_site_url(&parsed).is_none(),
+                "NVD normalizer must reject malformed/injected CVE URL `{malicious}`"
+            );
+        }
+
+        let long_cve = Url::parse("https://nvd.nist.gov/vuln/detail/cve-2026-1234567").unwrap();
+        let plan = normalize_site_url(&long_cve).unwrap();
+        assert_eq!(
+            plan.fetch_url.as_str(),
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2026-1234567"
+        );
     }
 }

@@ -4,8 +4,9 @@ publisher_id = "oms-dev"
 module_package_version = "0.1.0"
 rust_sdk_version = "0.1.0"
 target_triple = "x86_64-unknown-linux-gnu"
-transport = "static_rust"
-trust_class = "trusted_static"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-web"
 description = "Opt-in SSRF-safe web fetch reader and brokered multi-provider web_search tools for OMS"
 
 [[interfaces]]
@@ -66,4 +67,40 @@ redirect_policy = { mode = "deny_all" }
 cap = "network_connect"
 origin = "https://html.duckduckgo.com"
 protocol = "https"
-redirect_policy = { mode = "same_origin_only" }
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://lite.duckduckgo.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.anthropic.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.openai.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://generativelanguage.googleapis.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.x.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://openrouter.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }

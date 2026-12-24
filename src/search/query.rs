@@ -2,7 +2,7 @@
 
 use url::Url;
 
-use crate::search::{SearchQuery, SearchResultItem};
+use crate::search::{SearchCitation, SearchQuery, SearchResultItem};
 
 /// Parsed search query combining free-text terms with inline `site:` / `-site:` / date directives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +135,19 @@ pub fn filter_search_results(
     results
         .into_iter()
         .filter(|item| matches_domain_filters(&item.url, parsed))
+        .take(max_results)
+        .collect()
+}
+
+/// Apply domain allow/deny filters and `max_results` truncation to returned search citations.
+pub(super) fn filter_search_citations(
+    citations: Vec<SearchCitation>,
+    parsed: &ParsedSearchQuery,
+    max_results: usize,
+) -> Vec<SearchCitation> {
+    citations
+        .into_iter()
+        .filter(|citation| matches_domain_filters(&citation.url, parsed))
         .take(max_results)
         .collect()
 }

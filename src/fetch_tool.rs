@@ -13,16 +13,16 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    error::WebToolError,
+    error::{WebToolError, scrub_url_for_display},
     html::{
         DEFAULT_MAX_MARKDOWN_BYTES, HtmlConversionMode, HtmlToMarkdownOptions, html_to_markdown,
         looks_like_html,
     },
     http::{
-        DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT, FetchRedirectPolicy, HttpMethod,
-        SafeHttpClient, canonical_origin_str,
+        DEFAULT_MAX_REDIRECT_HOPS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT,
+        FetchRedirectPolicy, HttpMethod, SafeHttpClient, canonical_origin_str,
     },
-    selector::{LineSelection, apply_line_selection, parse_url_target},
+    selector::{LineSelection, ParsedUrlTarget, apply_line_selection, parse_url_target},
     sites::{SitePlan, normalize_site_url, render_site_response},
     ssrf::{SsrfGuard, SsrfPolicy},
 };
@@ -123,11 +123,23 @@ pub struct FetchTool {
     config: FetchConfig,
 }
 
+struct ResolvedFetchTarget {
+    parsed_target: ParsedUrlTarget,
+    raw_mode: bool,
+    requested_url: Url,
+    site_plan: Option<SitePlan>,
+    target_url: Url,
+}
+
 impl FetchTool {
-    /// Construct a [`FetchTool`] with strict production SSRF defaults and `reqwest` (`rustls-tls`).
+    /// Construct a [`FetchTool`] with strict production SSRF defaults, same-origin redirects
+    /// (matching [`ContractRedirectPolicy::SameOriginOnly`]), and `reqwest` (`rustls-tls`).
     pub fn new(config: FetchConfig) -> Result<Self, WebToolError> {
         let guard = SsrfGuard::new(SsrfPolicy::strict());
         let client = SafeHttpClient::new(guard)?
+            .with_redirect_policy(FetchRedirectPolicy::SameOriginOnly {
+                max_hops: DEFAULT_MAX_REDIRECT_HOPS,
+            })
             .with_max_response_bytes(config.max_response_bytes)
             .with_default_timeout(config.default_timeout);
         Ok(Self {
@@ -147,15 +159,11 @@ impl FetchTool {
         &self.client
     }
 
-    /// Execute a fetch directly (used by both [`Tool::execute`] and programmatic callers).
-    pub async fn fetch_url(
+    fn resolve_target(
         &self,
         raw_target: &str,
         raw_override: Option<bool>,
-        max_bytes: Option<usize>,
-        max_lines: Option<usize>,
-        timeout_ms: Option<u64>,
-    ) -> Result<FetchOutput, WebToolError> {
+    ) -> Result<ResolvedFetchTarget, WebToolError> {
         let parsed_target = parse_url_target(raw_target)?;
         let raw_mode = parsed_target.raw || raw_override.unwrap_or(false);
 
@@ -173,6 +181,64 @@ impl FetchTool {
         let target_url = site_plan
             .as_ref()
             .map_or_else(|| requested_url.clone(), |plan| plan.fetch_url.clone());
+
+        self.client.guard().validate_parsed_url(&target_url)?;
+
+        Ok(ResolvedFetchTarget {
+            parsed_target,
+            raw_mode,
+            requested_url,
+            site_plan,
+            target_url,
+        })
+    }
+
+    fn contract_redirect_policy(&self) -> Result<ContractRedirectPolicy, SdkError> {
+        match self.client.redirect_policy() {
+            FetchRedirectPolicy::DenyAll => Ok(ContractRedirectPolicy::DenyAll),
+            FetchRedirectPolicy::SameOriginOnly { .. } => {
+                Ok(ContractRedirectPolicy::SameOriginOnly)
+            }
+            FetchRedirectPolicy::AllowListedOrigins { origins, .. } => {
+                Ok(ContractRedirectPolicy::AllowListedOrigins {
+                    origins: origins.clone(),
+                })
+            }
+            FetchRedirectPolicy::FollowValidated { .. } => Err(SdkError::CapabilityDenied(
+                "FetchRedirectPolicy::FollowValidated allows cross-origin redirects that cannot be represented in oms_contracts::RedirectPolicy; configure DenyAll, SameOriginOnly, or AllowListedOrigins"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Execute a fetch directly (used by both [`Tool::execute`] and programmatic callers).
+    pub async fn fetch_url(
+        &self,
+        raw_target: &str,
+        raw_override: Option<bool>,
+        max_bytes: Option<usize>,
+        max_lines: Option<usize>,
+        timeout_ms: Option<u64>,
+    ) -> Result<FetchOutput, WebToolError> {
+        let resolved = self.resolve_target(raw_target, raw_override)?;
+        self.fetch_resolved(resolved, max_bytes, max_lines, timeout_ms)
+            .await
+    }
+
+    async fn fetch_resolved(
+        &self,
+        resolved: ResolvedFetchTarget,
+        max_bytes: Option<usize>,
+        max_lines: Option<usize>,
+        timeout_ms: Option<u64>,
+    ) -> Result<FetchOutput, WebToolError> {
+        let ResolvedFetchTarget {
+            parsed_target,
+            raw_mode,
+            requested_url,
+            site_plan,
+            target_url,
+        } = resolved;
 
         let mut request_headers = Vec::new();
         if let Some(plan) = &site_plan {
@@ -374,25 +440,15 @@ impl Tool for FetchTool {
         let input: FetchInput = serde_json::from_value(arguments.clone()).map_err(|error| {
             SdkError::InvalidArgument(format!("invalid fetch arguments: {error}"))
         })?;
-        let target = parse_url_target(&input.url)?;
-        let url = self.client.guard().validate_url_syntax(&target.url)?;
-        let protocol = if url.scheme() == "https" {
+        let resolved = self.resolve_target(&input.url, input.raw)?;
+        let redirect_policy = self.contract_redirect_policy()?;
+        let protocol = if resolved.target_url.scheme() == "https" {
             NetworkProtocol::Https
         } else {
             NetworkProtocol::Http
         };
-        let redirect_policy = match self.client.redirect_policy() {
-            FetchRedirectPolicy::DenyAll => ContractRedirectPolicy::DenyAll,
-            FetchRedirectPolicy::SameOriginOnly { .. }
-            | FetchRedirectPolicy::FollowValidated { .. } => ContractRedirectPolicy::SameOriginOnly,
-            FetchRedirectPolicy::AllowListedOrigins { origins, .. } => {
-                ContractRedirectPolicy::AllowListedOrigins {
-                    origins: origins.clone(),
-                }
-            }
-        };
         Ok(vec![CapabilitySpec::NetworkConnect {
-            origin: canonical_origin_str(&url),
+            origin: canonical_origin_str(&resolved.target_url),
             protocol,
             redirect_policy,
         }])
@@ -414,25 +470,27 @@ impl Tool for FetchTool {
                 SdkError::InvalidArgument(format!("invalid fetch arguments: {error}"))
             })?;
 
+        // Fail closed before emitting progress or performing network I/O so unrepresentable
+        // cross-origin redirect policies and disallowed URLs (such as embedded userinfo) never
+        // bypass authority checks or leak into progress events.
+        let _redirect_policy = self.contract_redirect_policy()?;
+        let resolved = self.resolve_target(&input.url, input.raw)?;
+
+        let safe_target_url = scrub_url_for_display(resolved.target_url.as_str());
         ctx.progress
-            .emit(format!("fetching {}", input.url), None, None)
+            .emit(format!("fetching {safe_target_url}"), None, None)
             .await?;
 
         let result = self
-            .fetch_url(
-                &input.url,
-                input.raw,
-                input.max_bytes,
-                input.max_lines,
-                input.timeout_ms,
-            )
+            .fetch_resolved(resolved, input.max_bytes, input.max_lines, input.timeout_ms)
             .await?;
 
+        let safe_final_url = scrub_url_for_display(&result.details.final_url);
         ctx.progress
             .emit(
                 format!(
-                    "fetched {} ({} bytes, status {})",
-                    result.details.final_url, result.details.bytes_read, result.details.status
+                    "fetched {safe_final_url} ({} bytes, status {})",
+                    result.details.bytes_read, result.details.status
                 ),
                 Some(result.details.bytes_read as u64),
                 Some(result.details.bytes_read as u64),

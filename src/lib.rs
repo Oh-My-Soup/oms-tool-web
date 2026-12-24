@@ -86,8 +86,9 @@ pub use selector::{
 };
 pub use sites::{SiteKind, SitePlan, SiteRenderer, normalize_site_url, render_site_response};
 pub use ssrf::{
-    DnsResolver, MAX_RESOLVED_ADDRS, SsrfGuard, SsrfPolicy, StaticDnsResolver, TokioDnsResolver,
-    ValidatedEndpoint, validate_hostname, validate_ip,
+    DEFAULT_DNS_TIMEOUT, DnsResolver, HARD_MAX_DNS_TIMEOUT, MAX_RESOLVED_ADDRS, SsrfGuard,
+    SsrfPolicy, StaticDnsResolver, TokioDnsResolver, ValidatedEndpoint, validate_hostname,
+    validate_ip,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
@@ -109,7 +110,7 @@ pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
     default_handshake_info(
         MODULE_ID,
         MODULE_VERSION,
-        TrustClass::TrustedStatic,
+        TrustClass::ConfinedNative,
         &[ContractSlot::Tool],
         limits,
     )
@@ -146,7 +147,9 @@ pub(crate) fn extract_fencing_epochs(
 
 #[cfg(test)]
 mod manifest_tests {
-    use oms_contracts::ModuleManifest;
+    use oms_contracts::{
+        CapabilitySpec, ModuleManifest, ModuleTransport, NetworkProtocol, RedirectPolicy,
+    };
 
     use super::*;
 
@@ -156,5 +159,57 @@ mod manifest_tests {
         manifest.check_host_compatibility().unwrap();
         assert_eq!(manifest.module_id.as_str(), MODULE_ID);
         assert_eq!(manifest.publisher_id.as_str(), PUBLISHER_ID);
+        assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+        assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+        assert!(manifest.entrypoint.is_some());
+
+        let limits = WireLimits::default();
+        let info = handshake_info(&limits);
+        let expected_confined = default_handshake_info(
+            MODULE_ID,
+            MODULE_VERSION,
+            TrustClass::ConfinedNative,
+            &[ContractSlot::Tool],
+            &limits,
+        );
+        let unexpected_static = default_handshake_info(
+            MODULE_ID,
+            MODULE_VERSION,
+            TrustClass::TrustedStatic,
+            &[ContractSlot::Tool],
+            &limits,
+        );
+        assert_eq!(info.trust_class, expected_confined.trust_class);
+        assert_ne!(info.trust_class, unexpected_static.trust_class);
+
+        let expected_origins = [
+            "https://api.search.brave.com",
+            "https://api.tavily.com",
+            "https://api.exa.ai",
+            "https://api.perplexity.ai",
+            "https://kagi.com",
+            "https://api.firecrawl.dev",
+            "https://api.parallel.ai",
+            "https://s.jina.ai",
+            "https://html.duckduckgo.com",
+            "https://lite.duckduckgo.com",
+            "https://api.anthropic.com",
+            "https://api.openai.com",
+            "https://generativelanguage.googleapis.com",
+            "https://api.x.ai",
+            "https://openrouter.ai",
+        ];
+
+        let caps = &manifest.interfaces[0].capabilities;
+        for origin in expected_origins {
+            assert!(
+                caps.contains(&CapabilitySpec::NetworkConnect {
+                    origin: origin.to_owned(),
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                }),
+                "manifest missing NetworkConnect(DenyAll) capability for {origin}"
+            );
+        }
     }
 }

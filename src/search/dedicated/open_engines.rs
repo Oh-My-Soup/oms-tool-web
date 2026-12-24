@@ -367,14 +367,28 @@ impl SearchProviderAdapter for DuckDuckGoSearchAdapter {
     }
 }
 
+/// Hard upper bound on `<a>` anchors scanned in one `DuckDuckGo` HTML response (`CS-37`).
+const MAX_DDG_SCANNED_ANCHORS: usize = 2_048;
+
+/// Hard upper bound on byte length cleaned for one anchor title (`CS-37`).
+const MAX_DDG_TITLE_HTML_BYTES: usize = 4_096;
+
 /// Parse results from either `DuckDuckGo` HTML (`result__a` / `result__snippet`) or Lite
 /// (`result-link` / `result-snippet`) markup without regexes or `unsafe`.
 pub fn parse_duckduckgo_results(html: &str) -> Vec<SearchResultItem> {
     let mut results = Vec::new();
     let mut seen_urls = Vec::new();
+    let mut scanned_anchors = 0usize;
 
     let mut rest = html;
-    while let Some(tag_start) = find_next_anchor(rest) {
+    while scanned_anchors < MAX_DDG_SCANNED_ANCHORS
+        && results.len() < crate::search::HARD_MAX_SEARCH_RESULTS
+    {
+        let Some(tag_start) = find_next_anchor(rest) else {
+            break;
+        };
+        scanned_anchors = scanned_anchors.saturating_add(1);
+
         let after_start = rest.get(tag_start..).unwrap_or_default();
         let Some(open_end) = after_start.find('>') else {
             break;
@@ -395,7 +409,8 @@ pub fn parse_duckduckgo_results(html: &str) -> Vec<SearchResultItem> {
         if is_result_anchor {
             if let Some(raw_href) = extract_attr_value(open_tag, "href") {
                 if let Some(target_url) = unwrap_ddg_url(&raw_href) {
-                    let title = clean_inline_html(inner);
+                    let bounded_inner = floor_prefix(inner, MAX_DDG_TITLE_HTML_BYTES);
+                    let title = clean_inline_html(bounded_inner);
                     if !title.is_empty() && !seen_urls.iter().any(|seen| seen == &target_url) {
                         seen_urls.push(target_url.clone());
                         let lookahead_limit = find_next_result_marker(next_rest).unwrap_or(2048);
@@ -520,9 +535,34 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    let lower_haystack = haystack.to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    lower_haystack.find(&lower_needle)
+    let needle_bytes = needle.as_bytes();
+    let (&first_byte, rest_needle) = needle_bytes.split_first()?;
+    let hay_bytes = haystack.as_bytes();
+    if needle_bytes.len() > hay_bytes.len() {
+        return None;
+    }
+    let first_lower = first_byte.to_ascii_lowercase();
+    let first_upper = first_byte.to_ascii_uppercase();
+    let limit = hay_bytes.len().saturating_sub(needle_bytes.len());
+    let mut idx = 0usize;
+    while idx <= limit {
+        let Some(&byte) = hay_bytes.get(idx) else {
+            break;
+        };
+        if byte == first_lower || byte == first_upper {
+            let after_first = idx.saturating_add(1);
+            let end = idx.saturating_add(needle_bytes.len());
+            if hay_bytes
+                .get(after_first..end)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(rest_needle))
+                && haystack.is_char_boundary(idx)
+            {
+                return Some(idx);
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    None
 }
 
 fn floor_prefix(text: &str, max_bytes: usize) -> &str {

@@ -11,6 +11,7 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
+    error::scrub_web_error_message,
     extract_fencing_epochs,
     search::{
         DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, HARD_MAX_SEARCH_RESULTS,
@@ -250,8 +251,9 @@ impl Tool for WebSearchTool {
             .unwrap_or(self.config.default_timeout_ms)
             .clamp(1, 120_000);
 
+        let safe_query = scrub_web_error_message(&search_query.query);
         ctx.progress
-            .emit(format!("searching web: {}", search_query.query), None, None)
+            .emit(format!("searching web: {safe_query}"), None, None)
             .await?;
 
         let report = self.chain.execute(&search_query, epochs).await?;

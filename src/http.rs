@@ -1,11 +1,10 @@
 //! Injectable HTTP transport (`WebHttpClient`), `reqwest` (`rustls-tls`) implementation with
 //! pinned DNS resolution, and SSRF-enforcing hop-by-hop redirect/cookie runner (`SafeHttpClient`).
 
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::RedirectPolicy as ContractRedirectPolicy;
-use oms_provider_support::scrub_error_message;
 use reqwest::{
     Method,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -13,7 +12,11 @@ use reqwest::{
 };
 use url::Url;
 
-use crate::{cookies::SessionCookieJar, error::WebToolError, ssrf::SsrfGuard};
+use crate::{
+    cookies::SessionCookieJar,
+    error::{WebToolError, scrub_url_for_display, scrub_web_error_message},
+    ssrf::{MAX_RESOLVED_ADDRS, SsrfGuard, validate_ip},
+};
 
 /// Default redirect hop cap (`<= 5` per `P0-17`).
 pub const DEFAULT_MAX_REDIRECT_HOPS: u8 = 5;
@@ -70,6 +73,24 @@ const BODY_HEADERS: &[&str] = &[
     "transfer-encoding",
 ];
 
+/// Redact sensitive HTTP header values for `Debug` formatting (`CS-54`).
+pub(crate) fn redact_headers_for_debug(headers: &[(String, String)]) -> Vec<(&str, Cow<'_, str>)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let redacted = SENSITIVE_HEADERS
+                .iter()
+                .any(|sensitive| name.eq_ignore_ascii_case(sensitive));
+            let safe_value = if redacted {
+                Cow::Borrowed("<REDACTED>")
+            } else {
+                Cow::Owned(scrub_web_error_message(value))
+            };
+            (name.as_str(), safe_value)
+        })
+        .collect()
+}
+
 /// Supported HTTP request methods for web fetch and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
@@ -113,27 +134,12 @@ pub struct WebHttpRequest {
 
 impl fmt::Debug for WebHttpRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                let redacted = SENSITIVE_HEADERS
-                    .iter()
-                    .any(|sensitive| name.eq_ignore_ascii_case(sensitive));
-                (
-                    name.as_str(),
-                    if redacted {
-                        "<REDACTED>"
-                    } else {
-                        value.as_str()
-                    },
-                )
-            })
-            .collect();
+        let safe_headers = redact_headers_for_debug(&self.headers);
+        let safe_url = scrub_url_for_display(self.url.as_str());
         formatter
             .debug_struct("WebHttpRequest")
             .field("method", &self.method)
-            .field("url", &self.url.as_str())
+            .field("url", &safe_url)
             .field("headers", &safe_headers)
             .field("body_len", &self.body.len())
             .field("timeout", &self.timeout)
@@ -155,23 +161,7 @@ pub struct WebHttpResponse {
 
 impl fmt::Debug for WebHttpResponse {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                let redacted = SENSITIVE_HEADERS
-                    .iter()
-                    .any(|sensitive| name.eq_ignore_ascii_case(sensitive));
-                (
-                    name.as_str(),
-                    if redacted {
-                        "<REDACTED>"
-                    } else {
-                        value.as_str()
-                    },
-                )
-            })
-            .collect();
+        let safe_headers = redact_headers_for_debug(&self.headers);
         formatter
             .debug_struct("WebHttpResponse")
             .field("status", &self.status)
@@ -214,17 +204,22 @@ pub trait WebHttpClient: Send + Sync {
 pub enum FetchRedirectPolicy {
     /// Refuse every HTTP redirect (fail closed).
     DenyAll,
-    /// Follow redirects only to the exact same `scheme://host:port` origin, up to `max_hops`.
+    /// Follow redirects only to the exact same `scheme://host:port` origin, up to `max_hops`
+    /// (default policy, up to `5` hops).
     SameOriginOnly { max_hops: u8 },
     /// Follow redirects only to explicitly allow-listed canonical origins, up to `max_hops`.
     AllowListedOrigins { origins: Vec<String>, max_hops: u8 },
-    /// Follow HTTP redirects to any SSRF-validated destination, up to `max_hops` (default `5`).
+    /// Follow HTTP redirects to any SSRF-validated destination, up to `max_hops`.
+    ///
+    /// Note: Cross-origin redirects cannot be represented in [`oms_contracts::RedirectPolicy`],
+    /// so [`crate::FetchTool`] fails closed under the [`oms_sdk::Tool`] trait if configured with
+    /// this policy.
     FollowValidated { max_hops: u8 },
 }
 
 impl Default for FetchRedirectPolicy {
     fn default() -> Self {
-        Self::FollowValidated {
+        Self::SameOriginOnly {
             max_hops: DEFAULT_MAX_REDIRECT_HOPS,
         }
     }
@@ -258,7 +253,7 @@ impl FetchRedirectPolicy {
 }
 
 /// Final response produced by [`SafeHttpClient::execute`] after SSRF and redirect validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SafeHttpOutcome {
     pub status: u16,
     pub final_url: Url,
@@ -266,6 +261,22 @@ pub struct SafeHttpOutcome {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub truncated: bool,
+}
+
+impl fmt::Debug for SafeHttpOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_headers = redact_headers_for_debug(&self.headers);
+        let safe_url = scrub_url_for_display(self.final_url.as_str());
+        formatter
+            .debug_struct("SafeHttpOutcome")
+            .field("status", &self.status)
+            .field("final_url", &safe_url)
+            .field("redirect_count", &self.redirect_count)
+            .field("headers", &safe_headers)
+            .field("body_len", &self.body.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl SafeHttpOutcome {
@@ -371,15 +382,46 @@ impl SafeHttpClient {
         &self,
         method: HttpMethod,
         url: Url,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        timeout_override: Option<Duration>,
+        max_bytes_override: Option<usize>,
+    ) -> Result<SafeHttpOutcome, WebToolError> {
+        self.execute_with_redirect_policy(
+            method,
+            url,
+            headers,
+            body,
+            timeout_override,
+            max_bytes_override,
+            &self.redirect_policy,
+        )
+        .await
+    }
+
+    /// Execute an HTTP request under an explicit per-call [`FetchRedirectPolicy`], enforcing the
+    /// overall request deadline across DNS resolution, transport hops, and redirect revalidation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors SafeHttpClient::execute with an explicit per-call redirect policy override"
+    )]
+    pub async fn execute_with_redirect_policy(
+        &self,
+        method: HttpMethod,
+        url: Url,
         mut headers: Vec<(String, String)>,
         mut body: Vec<u8>,
         timeout_override: Option<Duration>,
         max_bytes_override: Option<usize>,
+        redirect_policy: &FetchRedirectPolicy,
     ) -> Result<SafeHttpOutcome, WebToolError> {
         let timeout = timeout_override
             .filter(|dur| !dur.is_zero())
             .unwrap_or(self.default_timeout)
             .min(HARD_MAX_REQUEST_TIMEOUT);
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
         let max_bytes = max_bytes_override
             .unwrap_or(self.max_response_bytes)
             .clamp(1, self.max_response_bytes);
@@ -392,8 +434,17 @@ impl SafeHttpClient {
         }
 
         let mut current_method = method;
-        let mut endpoint = self.guard.validate_and_resolve(&url).await?;
-        let max_hops = self.redirect_policy.max_hops();
+        let initial_remaining = remaining_until_deadline(deadline, "DNS resolution")?;
+        let mut endpoint =
+            tokio::time::timeout(initial_remaining, self.guard.validate_and_resolve(&url))
+                .await
+                .map_err(|_| {
+                    WebToolError::TimedOut(format!(
+                        "DNS resolution timed out after {}ms",
+                        timeout.as_millis()
+                    ))
+                })??;
+        let max_hops = redirect_policy.max_hops();
         let mut redirect_count: u8 = 0;
 
         loop {
@@ -404,17 +455,25 @@ impl SafeHttpClient {
                 }
             }
 
+            let hop_remaining = remaining_until_deadline(deadline, "HTTP request")?;
             let req = WebHttpRequest {
                 method: current_method,
                 url: endpoint.url.clone(),
                 headers: hop_headers,
                 body: body.clone(),
-                timeout,
+                timeout: hop_remaining,
                 max_response_bytes: max_bytes,
                 pinned_addrs: endpoint.pinned_addrs.clone(),
             };
 
-            let resp = self.transport.send(req).await?;
+            let resp = tokio::time::timeout(hop_remaining, self.transport.send(req))
+                .await
+                .map_err(|_| {
+                    WebToolError::TimedOut(format!(
+                        "HTTP request timed out after {}ms",
+                        timeout.as_millis()
+                    ))
+                })??;
 
             if let Some(jar) = &self.cookie_jar {
                 jar.store_from_headers(&endpoint.url, resp.headers_named("set-cookie"));
@@ -432,13 +491,27 @@ impl SafeHttpClient {
             }
 
             let next_url = resolve_redirect_location(&endpoint.url, &resp)?;
-            self.enforce_redirect_policy(&endpoint.url, &next_url, redirect_count, max_hops)?;
+            enforce_redirect_policy(
+                redirect_policy,
+                &endpoint.url,
+                &next_url,
+                redirect_count,
+                max_hops,
+            )?;
 
-            // Re-run full SSRF & DNS validation on the redirect destination!
-            let next_endpoint = self
-                .guard
-                .validate_redirect_hop(&endpoint.url, &next_url)
-                .await?;
+            // Re-run full SSRF & DNS validation on the redirect destination within the deadline!
+            let dns_remaining = remaining_until_deadline(deadline, "redirect DNS resolution")?;
+            let next_endpoint = tokio::time::timeout(
+                dns_remaining,
+                self.guard.validate_redirect_hop(&endpoint.url, &next_url),
+            )
+            .await
+            .map_err(|_| {
+                WebToolError::TimedOut(format!(
+                    "redirect DNS resolution timed out after {}ms",
+                    timeout.as_millis()
+                ))
+            })??;
 
             let same_origin =
                 canonical_origin_str(&endpoint.url) == canonical_origin_str(&next_endpoint.url);
@@ -475,54 +548,67 @@ impl SafeHttpClient {
             redirect_count = redirect_count.saturating_add(1);
         }
     }
+}
 
-    fn enforce_redirect_policy(
-        &self,
-        from_url: &Url,
-        next_url: &Url,
-        redirect_count: u8,
-        max_hops: u8,
-    ) -> Result<(), WebToolError> {
-        if matches!(self.redirect_policy, FetchRedirectPolicy::DenyAll) {
-            return Err(WebToolError::RedirectRefused(
-                "HTTP redirect denied by FetchRedirectPolicy::DenyAll".to_owned(),
-            ));
-        }
-        if redirect_count >= max_hops {
-            return Err(WebToolError::RedirectRefused(format!(
-                "HTTP redirect hop limit ({max_hops}) exceeded"
-            )));
-        }
+fn remaining_until_deadline(
+    deadline: tokio::time::Instant,
+    stage: &str,
+) -> Result<Duration, WebToolError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(WebToolError::TimedOut(format!(
+            "request deadline exceeded before {stage}"
+        )));
+    }
+    Ok(remaining)
+}
 
-        let from_origin = canonical_origin_str(from_url);
-        let next_origin = canonical_origin_str(next_url);
+fn enforce_redirect_policy(
+    redirect_policy: &FetchRedirectPolicy,
+    from_url: &Url,
+    next_url: &Url,
+    redirect_count: u8,
+    max_hops: u8,
+) -> Result<(), WebToolError> {
+    if matches!(redirect_policy, FetchRedirectPolicy::DenyAll) {
+        return Err(WebToolError::RedirectRefused(
+            "HTTP redirect denied by FetchRedirectPolicy::DenyAll".to_owned(),
+        ));
+    }
+    if redirect_count >= max_hops {
+        return Err(WebToolError::RedirectRefused(format!(
+            "HTTP redirect hop limit ({max_hops}) exceeded"
+        )));
+    }
 
-        match &self.redirect_policy {
-            FetchRedirectPolicy::DenyAll => Err(WebToolError::RedirectRefused(
-                "HTTP redirect denied by policy".to_owned(),
-            )),
-            FetchRedirectPolicy::SameOriginOnly { .. } => {
-                if from_origin != next_origin {
-                    return Err(WebToolError::RedirectRefused(format!(
-                        "cross-origin redirect denied: `{from_origin}` -> `{next_origin}`"
-                    )));
-                }
-                Ok(())
+    let from_origin = canonical_origin_str(from_url);
+    let next_origin = canonical_origin_str(next_url);
+
+    match redirect_policy {
+        FetchRedirectPolicy::DenyAll => Err(WebToolError::RedirectRefused(
+            "HTTP redirect denied by policy".to_owned(),
+        )),
+        FetchRedirectPolicy::SameOriginOnly { .. } => {
+            if from_origin != next_origin {
+                return Err(WebToolError::RedirectRefused(format!(
+                    "cross-origin redirect denied: `{from_origin}` -> `{next_origin}`"
+                )));
             }
-            FetchRedirectPolicy::AllowListedOrigins { origins, .. } => {
-                let allowed = origins.iter().any(|candidate| {
-                    Url::parse(candidate)
-                        .is_ok_and(|parsed| canonical_origin_str(&parsed) == next_origin)
-                });
-                if !allowed {
-                    return Err(WebToolError::RedirectRefused(format!(
-                        "redirect origin `{next_origin}` is not in allow-list"
-                    )));
-                }
-                Ok(())
-            }
-            FetchRedirectPolicy::FollowValidated { .. } => Ok(()),
+            Ok(())
         }
+        FetchRedirectPolicy::AllowListedOrigins { origins, .. } => {
+            let allowed = origins.iter().any(|candidate| {
+                Url::parse(candidate)
+                    .is_ok_and(|parsed| canonical_origin_str(&parsed) == next_origin)
+            });
+            if !allowed {
+                return Err(WebToolError::RedirectRefused(format!(
+                    "redirect origin `{next_origin}` is not in allow-list"
+                )));
+            }
+            Ok(())
+        }
+        FetchRedirectPolicy::FollowValidated { .. } => Ok(()),
     }
 }
 
@@ -681,8 +767,18 @@ impl ReqwestWebHttpClient {
 #[async_trait]
 impl WebHttpClient for ReqwestWebHttpClient {
     async fn send(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebToolError> {
-        // Re-validate URL syntax fail-closed even if invoked directly without SafeHttpClient.
+        // Re-validate URL syntax and every caller-supplied pinned SocketAddr fail-closed even if
+        // invoked directly without SafeHttpClient.
         self.guard.validate_parsed_url(&request.url)?;
+        if request.pinned_addrs.len() > MAX_RESOLVED_ADDRS {
+            return Err(WebToolError::InvalidArgument(format!(
+                "pinned_addrs exceeds maximum bound ({} > {MAX_RESOLVED_ADDRS})",
+                request.pinned_addrs.len()
+            )));
+        }
+        for addr in &request.pinned_addrs {
+            validate_ip(addr.ip(), self.guard.policy())?;
+        }
 
         let client = self.client_for_request(&request)?;
         let mut builder = client
@@ -708,7 +804,7 @@ impl WebHttpClient for ReqwestWebHttpClient {
         }
 
         let mut response = builder.send().await.map_err(|error| {
-            let scrubbed = scrub_error_message(&error.to_string());
+            let scrubbed = scrub_web_error_message(&error.to_string());
             if error.is_timeout() {
                 WebToolError::TimedOut(scrubbed)
             } else {
@@ -733,7 +829,7 @@ impl WebHttpClient for ReqwestWebHttpClient {
         let mut truncated = false;
 
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            let scrubbed = scrub_error_message(&error.to_string());
+            let scrubbed = scrub_web_error_message(&error.to_string());
             if error.is_timeout() {
                 WebToolError::TimedOut(scrubbed)
             } else {

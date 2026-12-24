@@ -16,6 +16,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -25,6 +26,12 @@ use crate::error::{SsrfViolationKind, WebToolError};
 
 /// Hard upper bound on DNS addresses accepted per resolution (`CS-37`).
 pub const MAX_RESOLVED_ADDRS: usize = 32;
+
+/// Default DNS resolution timeout enforced by [`TokioDnsResolver`] (`CS-37`).
+pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard upper bound on DNS resolution timeout (`CS-37`).
+pub const HARD_MAX_DNS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// SSRF validation policy.
 ///
@@ -87,15 +94,49 @@ pub trait DnsResolver: Send + Sync + fmt::Debug {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, WebToolError>;
 }
 
-/// Production DNS resolver backed by [`tokio::net::lookup_host`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TokioDnsResolver;
+/// Production DNS resolver backed by [`tokio::net::lookup_host`] with a strict timeout (`CS-37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokioDnsResolver {
+    timeout: Duration,
+}
+
+impl Default for TokioDnsResolver {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_DNS_TIMEOUT,
+        }
+    }
+}
+
+impl TokioDnsResolver {
+    /// Create a [`TokioDnsResolver`] with a custom lookup timeout (clamped to
+    /// [`HARD_MAX_DNS_TIMEOUT`]).
+    pub fn with_timeout(timeout: Duration) -> Self {
+        let clamped = if timeout.is_zero() {
+            DEFAULT_DNS_TIMEOUT
+        } else {
+            timeout.min(HARD_MAX_DNS_TIMEOUT)
+        };
+        Self { timeout: clamped }
+    }
+
+    /// Configured DNS lookup timeout.
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
 
 #[async_trait]
 impl DnsResolver for TokioDnsResolver {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, WebToolError> {
-        let iter = tokio::net::lookup_host((host, port))
+        let iter = tokio::time::timeout(self.timeout, tokio::net::lookup_host((host, port)))
             .await
+            .map_err(|_| {
+                WebToolError::TimedOut(format!(
+                    "DNS resolution timed out for `{host}` after {}ms",
+                    self.timeout.as_millis()
+                ))
+            })?
             .map_err(|error| {
                 WebToolError::ssrf(
                     SsrfViolationKind::DnsResolutionFailed,
@@ -189,7 +230,7 @@ impl SsrfGuard {
     pub fn new(policy: SsrfPolicy) -> Self {
         Self {
             policy,
-            resolver: Arc::new(TokioDnsResolver),
+            resolver: Arc::new(TokioDnsResolver::default()),
         }
     }
 
@@ -400,7 +441,8 @@ pub fn validate_hostname(domain: &str, policy: &SsrfPolicy) -> Result<(), WebToo
 
     if matches!(
         normalized.as_str(),
-        "metadata"
+        "localhost.localdomain"
+            | "metadata"
             | "metadata.google.internal"
             | "metadata.goog"
             | "metadata.azure.internal"
@@ -534,6 +576,26 @@ fn validate_ipv6(addr: Ipv6Addr, allow_loopback: bool) -> Result<(), WebToolErro
         }
     }
 
+    // RFC 2765 / RFC 6052 IPv4-translated IPv6 (`::ffff:0:0:0/96`): non-global translation bypass.
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return Err(WebToolError::ssrf(
+            SsrfViolationKind::Ipv4MappedIpv6Bypass,
+            format!("IPv4-translated IPv6 address `{addr}` (embedded `{embedded}`) is blocked"),
+        ));
+    }
+
     // Deprecated IPv4-compatible IPv6 (`::a.b.c.d` where first 96 bits are 0, excluding `::`/`::1`).
     if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
     {
@@ -631,11 +693,24 @@ fn validate_ipv6(addr: Ipv6Addr, allow_loopback: bool) -> Result<(), WebToolErro
         ));
     }
 
-    // Documentation `2001:db8::/32`, benchmarking `2001:2::/48`, discard-only `100::/64`
-    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
-    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
-    if is_documentation || is_benchmarking || is_discard {
+    // Fail closed on all prefixes outside the IANA global unicast range `2000::/3`
+    // (blocks `1::1`, `100::/64` discard-only, `5f00::/16` SRv6, `fe00::/9`, `::ffff:<v4>`, etc.).
+    if (segs[0] & 0xe000) != 0x2000 {
+        return Err(WebToolError::ssrf(
+            SsrfViolationKind::ReservedAddress,
+            format!("non-global IPv6 address `{addr}` outside 2000::/3 is blocked"),
+        ));
+    }
+
+    // Non-global IETF special-purpose prefixes inside `2000::/3`:
+    // - `2001:0000::/23` IETF Protocol Assignments (Teredo, `2001:2::/48` benchmarking,
+    //   `2001:10::/28` ORCHID, `2001:20::/28` ORCHIDv2, `2001:30::/28` DRIP, etc.)
+    // - `2001:0db8::/32` Documentation (RFC 3849)
+    // - `3fff::/20` Documentation (RFC 9637)
+    let is_ietf_protocol = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000;
+    let is_doc_rfc3849 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_doc_rfc9637 = segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000;
+    if is_ietf_protocol || is_doc_rfc3849 || is_doc_rfc9637 {
         return Err(WebToolError::ssrf(
             SsrfViolationKind::ReservedAddress,
             format!("reserved IPv6 address `{addr}` is blocked"),
@@ -666,6 +741,14 @@ mod tests {
             ("http://[::1]/", SsrfViolationKind::LoopbackAddress),
             ("http://localhost/", SsrfViolationKind::BlockedHostname),
             ("http://sub.localhost/", SsrfViolationKind::BlockedHostname),
+            (
+                "http://localhost.localdomain/",
+                SsrfViolationKind::BlockedHostname,
+            ),
+            (
+                "http://sub.localhost.localdomain/",
+                SsrfViolationKind::BlockedHostname,
+            ),
             ("http://10.0.0.1/", SsrfViolationKind::PrivateAddress),
             ("http://172.16.0.1/", SsrfViolationKind::PrivateAddress),
             ("http://172.31.255.255/", SsrfViolationKind::PrivateAddress),
@@ -735,6 +818,8 @@ mod tests {
             "http://[::ffff:192.168.1.1]/",
             "http://[::ffff:100.64.0.1]/",
             "http://[::127.0.0.1]/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[::ffff:0:169.254.169.254]/",
             "http://[64:ff9b::169.254.169.254]/",
             "http://[2002:7f00:0001::1]/",
             "http://[2002:a9fe:a9fe::1]/",
@@ -758,6 +843,32 @@ mod tests {
             assert!(
                 loopback_override.validate_url_syntax(raw).is_err(),
                 "IPv4-mapped bypass {raw} must never bypass even under loopback override"
+            );
+        }
+
+        // Non-global and IETF-reserved IPv6 prefixes outside or inside 2000::/3 MUST be blocked.
+        for reserved_raw in [
+            "http://[1::1]/",
+            "http://[100::1]/",
+            "http://[2001:10::1]/",
+            "http://[2001:20::1]/",
+            "http://[2001:db8::1]/",
+            "http://[3fff::1]/",
+            "http://[5f00::1]/",
+            "http://[fe00::1]/",
+        ] {
+            let err = guard
+                .validate_url_syntax(reserved_raw)
+                .expect_err(&format!("expected reserved IPv6 block for {reserved_raw}"));
+            assert!(
+                matches!(
+                    err,
+                    WebToolError::SsrfBlocked {
+                        kind: SsrfViolationKind::ReservedAddress,
+                        ..
+                    }
+                ),
+                "unexpected error for {reserved_raw}: {err:?}"
             );
         }
     }

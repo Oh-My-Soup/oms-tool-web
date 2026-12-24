@@ -11,6 +11,15 @@ pub(super) const MAX_DOM_NODES: usize = 32_768;
 /// Hard maximum attributes stored per element (`CS-37`).
 const MAX_ATTRS_PER_TAG: usize = 32;
 
+/// Hard maximum byte span scanned while parsing a single opening tag (`CS-37`).
+const MAX_OPENING_TAG_BYTES: usize = 16 * 1024;
+
+/// Hard maximum cumulative bytes scanned across failed opening-tag parses per document (`CS-37`).
+const MAX_FAILED_TAG_SCAN_BYTES: usize = 64 * 1024;
+
+/// Hard maximum tokenizer iterations per document (`CS-37`).
+const MAX_PARSE_STEPS: usize = MAX_DOM_NODES * 4;
+
 /// Mini-DOM node produced by [`parse_html`].
 #[derive(Debug, Clone)]
 pub(super) enum Node {
@@ -43,8 +52,11 @@ pub(super) fn parse_html(input: &str) -> Vec<Node> {
 
     let bytes = input.as_bytes();
     let mut pos: usize = 0;
+    let mut steps: usize = 0;
+    let mut failed_tag_scan_budget: usize = MAX_FAILED_TAG_SCAN_BYTES;
 
-    while pos < bytes.len() && node_count < MAX_DOM_NODES {
+    while pos < bytes.len() && node_count < MAX_DOM_NODES && steps < MAX_PARSE_STEPS {
+        steps = steps.saturating_add(1);
         let rest = input.get(pos..).unwrap_or_default();
         let Some(lt_rel) = rest.find('<') else {
             push_text(&mut stack, &mut root_children, rest, &mut node_count);
@@ -120,7 +132,7 @@ pub(super) fn parse_html(input: &str) -> Vec<Node> {
             attrs,
             self_closing,
             consumed,
-        }) = parse_opening_tag(tag_rest)
+        }) = parse_opening_tag(tag_rest, &mut failed_tag_scan_budget)
         else {
             // Bare `<` that is not a valid tag: treat as literal text.
             push_text_raw(&mut stack, &mut root_children, "<", &mut node_count);
@@ -132,6 +144,7 @@ pub(super) fn parse_html(input: &str) -> Vec<Node> {
         // Raw-text elements (`<script>`, `<style>`, `<noscript>`, `<template>`) are skipped
         // cleanly until their closing tag so JS/CSS never leaks into Markdown or confuses parsing.
         if is_raw_ignored_tag(&tag_name) {
+            node_count = node_count.saturating_add(1);
             if !self_closing {
                 pos = skip_until_closing_tag(input, pos, &tag_name);
             }
@@ -232,7 +245,10 @@ struct ParsedOpeningTag {
     consumed: usize,
 }
 
-fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
+fn parse_opening_tag(tag_rest: &str, failed_scan_budget: &mut usize) -> Option<ParsedOpeningTag> {
+    if *failed_scan_budget == 0 {
+        return None;
+    }
     let after_lt = tag_rest.strip_prefix('<')?;
     let first_byte = after_lt.as_bytes().first().copied()?;
     if !first_byte.is_ascii_alphabetic() {
@@ -240,8 +256,12 @@ fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
     }
 
     let bytes = tag_rest.as_bytes();
+    let scan_limit = bytes.len().min(MAX_OPENING_TAG_BYTES);
     let mut idx = 1usize;
-    while let Some(&byte) = bytes.get(idx) {
+    while idx < scan_limit {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':') {
             idx = idx.saturating_add(1);
         } else {
@@ -253,10 +273,17 @@ fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut self_closing = false;
 
-    while let Some(&byte) = bytes.get(idx) {
+    while idx < scan_limit {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
         if byte.is_ascii_whitespace() {
             idx = idx.saturating_add(1);
             continue;
+        }
+        if byte == b'<' {
+            *failed_scan_budget = failed_scan_budget.saturating_sub(idx);
+            return None;
         }
         if byte == b'>' {
             return Some(ParsedOpeningTag {
@@ -282,8 +309,11 @@ fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
 
         // Parse attribute name
         let name_start = idx;
-        while let Some(&attr_byte) = bytes.get(idx) {
-            if attr_byte.is_ascii_whitespace() || matches!(attr_byte, b'=' | b'>' | b'/') {
+        while idx < scan_limit {
+            let Some(&attr_byte) = bytes.get(idx) else {
+                break;
+            };
+            if attr_byte.is_ascii_whitespace() || matches!(attr_byte, b'=' | b'>' | b'/' | b'<') {
                 break;
             }
             idx = idx.saturating_add(1);
@@ -293,36 +323,43 @@ fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+        while idx < scan_limit && bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
             idx = idx.saturating_add(1);
         }
 
-        let attr_value = if bytes.get(idx) == Some(&b'=') {
+        let attr_value = if idx < scan_limit && bytes.get(idx) == Some(&b'=') {
             idx = idx.saturating_add(1);
-            while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+            while idx < scan_limit && bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
                 idx = idx.saturating_add(1);
             }
-            if let Some(&quote) = bytes
-                .get(idx)
+            if let Some(&quote) = (idx < scan_limit)
+                .then(|| bytes.get(idx))
+                .flatten()
                 .filter(|&&quote_byte| quote_byte == b'"' || quote_byte == b'\'')
             {
                 idx = idx.saturating_add(1);
                 let val_start = idx;
-                while let Some(&val_byte) = bytes.get(idx) {
+                while idx < scan_limit {
+                    let Some(&val_byte) = bytes.get(idx) else {
+                        break;
+                    };
                     if val_byte == quote {
                         break;
                     }
                     idx = idx.saturating_add(1);
                 }
                 let raw_val = tag_rest.get(val_start..idx).unwrap_or_default();
-                if bytes.get(idx) == Some(&quote) {
+                if idx < scan_limit && bytes.get(idx) == Some(&quote) {
                     idx = idx.saturating_add(1);
                 }
                 decode_html_entities(raw_val)
             } else {
                 let val_start = idx;
-                while let Some(&val_byte) = bytes.get(idx) {
-                    if val_byte.is_ascii_whitespace() || val_byte == b'>' {
+                while idx < scan_limit {
+                    let Some(&val_byte) = bytes.get(idx) else {
+                        break;
+                    };
+                    if val_byte.is_ascii_whitespace() || matches!(val_byte, b'>' | b'<') {
                         break;
                     }
                     idx = idx.saturating_add(1);
@@ -339,26 +376,35 @@ fn parse_opening_tag(tag_rest: &str) -> Option<ParsedOpeningTag> {
         }
     }
 
+    *failed_scan_budget = failed_scan_budget.saturating_sub(idx);
     None
 }
 
 fn skip_until_closing_tag(input: &str, start_pos: usize, tag_name: &str) -> usize {
-    let close_needle = format!("</{tag_name}");
-    let rest = input.get(start_pos..).unwrap_or_default();
-    let lower_rest = rest.to_ascii_lowercase();
-
+    let rest_bytes = input.as_bytes().get(start_pos..).unwrap_or_default();
+    let tag_bytes = tag_name.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = lower_rest
+
+    while let Some(rel) = rest_bytes
         .get(search_from..)
-        .and_then(|slice| slice.find(&close_needle))
+        .and_then(|slice| slice.iter().position(|&byte| byte == b'<'))
     {
-        let match_pos = search_from.saturating_add(rel);
-        let after_name = match_pos.saturating_add(close_needle.len());
-        let next_byte = lower_rest.as_bytes().get(after_name).copied();
-        if next_byte.is_none_or(|byte| byte == b'>' || byte.is_ascii_whitespace()) {
-            if let Some(gt_rel) = lower_rest
+        let lt_pos = search_from.saturating_add(rel);
+        let slash_pos = lt_pos.saturating_add(1);
+        let name_start = lt_pos.saturating_add(2);
+        let after_name = name_start.saturating_add(tag_bytes.len());
+
+        if rest_bytes.get(slash_pos) == Some(&b'/')
+            && rest_bytes
+                .get(name_start..after_name)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(tag_bytes))
+            && rest_bytes
+                .get(after_name)
+                .is_none_or(|&byte| byte == b'>' || byte.is_ascii_whitespace())
+        {
+            if let Some(gt_rel) = rest_bytes
                 .get(after_name..)
-                .and_then(|slice| slice.find('>'))
+                .and_then(|slice| slice.iter().position(|&byte| byte == b'>'))
             {
                 return start_pos
                     .saturating_add(after_name)
@@ -367,7 +413,7 @@ fn skip_until_closing_tag(input: &str, start_pos: usize, tag_name: &str) -> usiz
             }
             return input.len();
         }
-        search_from = after_name;
+        search_from = slash_pos;
     }
 
     input.len()

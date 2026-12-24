@@ -186,6 +186,7 @@ impl SessionCookieJar {
             // Preserve existing HttpOnly flag? No: HTTP Set-Cookie replaces same key cleanly.
             guard.next_seq = guard.next_seq.saturating_add(1);
             let seq = guard.next_seq;
+            let cookie_domain = parsed.domain.clone();
             guard.entries.insert(
                 key,
                 StoredCookie {
@@ -194,7 +195,7 @@ impl SessionCookieJar {
                 },
             );
 
-            enforce_domain_bound(&mut guard.entries, &req_host, self.max_per_domain);
+            enforce_domain_bound(&mut guard.entries, &cookie_domain, self.max_per_domain);
             enforce_total_bound(&mut guard.entries, self.max_total);
         }
     }
@@ -484,47 +485,57 @@ fn enforce_total_bound(entries: &mut BTreeMap<CookieKey, StoredCookie>, max_tota
     }
 }
 
-/// Minimal pure-Rust IMF-fixdate / RFC 1123 HTTP date parser (`Wed, 21 Oct 2015 07:28:00 GMT`).
+/// Minimal pure-Rust IMF-fixdate / RFC 1123 and RFC 850 HTTP date parser
+/// (e.g. `Wed, 21 Oct 2015 07:28:00 GMT` and `Thu, 01-Jan-1970 00:00:00 GMT`).
 fn parse_http_date_unix_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     let after_comma = trimmed
         .split_once(',')
         .map_or(trimmed, |(_, rest)| rest.trim());
     let mut tokens = after_comma.split_whitespace();
-    let day_token = tokens.next()?;
-    let month_token = tokens.next()?;
-    let year_token = tokens.next()?;
-    let time_token = tokens.next()?;
+    let first_token = tokens.next()?;
 
-    // Support both `DD Mon YYYY` and `DD-Mon-YYYY` (RFC 850 style).
-    let (day, month, year) = if day_token.contains('-') {
-        let mut parts = day_token.split('-');
+    // Support both `DD-Mon-YYYY HH:MM:SS GMT` (RFC 850, 3 tokens after comma) and
+    // `DD Mon YYYY HH:MM:SS GMT` (IMF-fixdate / RFC 1123, 4 tokens after comma).
+    let (day, month, year, time_str) = if first_token.contains('-') {
+        let mut parts = first_token.split('-');
         let parsed_day = parts.next()?.parse::<u32>().ok()?;
         let parsed_month = parse_month(parts.next()?)?;
         let parsed_year_raw = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
         let parsed_year = if parsed_year_raw < 100 {
-            parsed_year_raw.saturating_add(2000)
+            // RFC 6265 §5.1.1: 70..=99 => 1970..=1999, 0..=69 => 2000..=2069.
+            if parsed_year_raw >= 70 {
+                parsed_year_raw.saturating_add(1900)
+            } else {
+                parsed_year_raw.saturating_add(2000)
+            }
         } else {
             parsed_year_raw
         };
-        (parsed_day, parsed_month, parsed_year)
+        let time_token = tokens.next()?;
+        (parsed_day, parsed_month, parsed_year, time_token)
     } else {
+        let month_token = tokens.next()?;
+        let year_token = tokens.next()?;
+        let time_token = tokens.next()?;
         (
-            day_token.parse::<u32>().ok()?,
+            first_token.parse::<u32>().ok()?,
             parse_month(month_token)?,
             year_token.parse::<u32>().ok()?,
+            time_token,
         )
     };
 
-    let time_str = if day_token.contains('-') {
-        month_token
-    } else {
-        time_token
-    };
     let mut hms = time_str.split(':');
     let hour = hms.next()?.parse::<u32>().ok()?;
     let minute = hms.next()?.parse::<u32>().ok()?;
     let second = hms.next()?.parse::<u32>().ok()?;
+    if hms.next().is_some() {
+        return None;
+    }
 
     if !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
@@ -665,5 +676,54 @@ mod tests {
         // Bounds cap evicts oldest cookies cleanly.
         jar.store_from_headers(&https_app, ["c1=1", "c2=2", "c3=3", "c4=4"]);
         assert!(jar.len() <= 4);
+    }
+
+    #[test]
+    fn domain_scoped_cookies_enforce_per_domain_limit_and_rfc850_expires_deletes() {
+        let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+        let jar = SessionCookieJar::with_clock(clock).with_limits(20, 2);
+
+        let sub_url = Url::parse("https://app.example.com/dashboard").unwrap();
+        let peer_url = Url::parse("https://other.example.com/dashboard").unwrap();
+
+        // Store 5 domain-scoped cookies targeting parent `example.com` from `app.example.com`.
+        jar.store_from_headers(
+            &sub_url,
+            [
+                "d1=v1; Domain=example.com; Path=/",
+                "d2=v2; Domain=example.com; Path=/",
+                "d3=v3; Domain=example.com; Path=/",
+                "d4=v4; Domain=example.com; Path=/",
+                "d5=v5; Domain=example.com; Path=/",
+            ],
+        );
+
+        // `max_per_domain = 2` MUST apply to `parsed.domain` (`example.com`), keeping only d4 & d5.
+        assert_eq!(jar.len(), 2);
+        assert_eq!(
+            jar.cookie_header_for(&peer_url).as_deref(),
+            Some("d4=v4; d5=v5")
+        );
+
+        // RFC 850 hyphenated epoch Expires MUST delete existing cookie, never keep it as session.
+        jar.store_from_headers(
+            &sub_url,
+            [
+                "d4=deleted; Domain=example.com; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
+                "d5=deleted; Domain=example.com; Path=/; Expires=Thu, 01-Jan-70 00:00:00 GMT",
+                "never_live=x; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
+            ],
+        );
+        assert!(jar.is_empty());
+        assert_eq!(jar.cookie_header_for(&sub_url), None);
+
+        // Future RFC 850 date parses to a concrete expiry timestamp.
+        jar.store_from_headers(
+            &sub_url,
+            ["future=ok; Path=/; Expires=Wed, 21-Oct-2037 07:28:00 GMT"],
+        );
+        let meta = jar.metadata_for(&sub_url);
+        assert_eq!(meta.len(), 1);
+        assert!(meta[0].expires_at_ms.is_some());
     }
 }
