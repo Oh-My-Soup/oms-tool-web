@@ -50,9 +50,7 @@ pub use http::{
     HARD_MAX_RESPONSE_BYTES, HttpMethod, ReqwestWebHttpClient, SafeHttpClient, SafeHttpOutcome,
     WebHttpClient, WebHttpRequest, WebHttpResponse, canonical_origin_str,
 };
-use oms_contracts::{
-    CapabilityEpoch, ContractSlot, LeaseEpoch, PolicyEpoch, ToolInvocation, TrustClass,
-};
+use oms_contracts::{ContractSlot, TrustClass};
 use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use search::{
@@ -126,23 +124,6 @@ pub fn build_rpc_server(
         .with_limits(limits)
         .with_tool(fetch_tool)
         .with_tool(search_tool)
-}
-
-pub(crate) fn extract_fencing_epochs(
-    invocation: &ToolInvocation,
-) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
-    match &invocation.binding {
-        Some(binding) => (
-            binding.lease_epoch,
-            binding.policy_epoch,
-            binding.capability_epoch,
-        ),
-        None => (
-            LeaseEpoch::initial(),
-            PolicyEpoch::initial(),
-            CapabilityEpoch::initial(),
-        ),
-    }
 }
 
 #[cfg(test)]

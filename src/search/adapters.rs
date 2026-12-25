@@ -7,12 +7,9 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
-use oms_contracts::{
-    CapabilityEpoch, CredentialScope, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
-    SecretHandleId,
-};
+use oms_contracts::{CredentialScope, HttpBrokerRequest, RedirectPolicy, SecretHandleId};
 use oms_provider_support::retry::{parse_retry_after, parse_retry_after_ms};
-use oms_sdk::{HttpCredentialBroker, SdkError};
+use oms_sdk::{EpochSnapshot, HttpCredentialBroker, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 use url::Url;
 
@@ -27,22 +24,7 @@ use crate::{
 pub const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fencing epochs propagated from a tool invocation into [`HttpBrokerRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchFencingEpochs {
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-impl Default for SearchFencingEpochs {
-    fn default() -> Self {
-        Self {
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
-        }
-    }
-}
+pub type SearchFencingEpochs = EpochSnapshot;
 
 /// Credential injection descriptor referencing an opaque [`SecretHandleId`] (`R19`).
 #[derive(Debug, Clone, PartialEq, Eq)]
