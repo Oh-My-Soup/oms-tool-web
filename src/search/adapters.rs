@@ -17,7 +17,7 @@ use oms_security_runtime::ScopedHttpCredentialBroker;
 use url::Url;
 
 use crate::{
-    error::{WebToolError, scrub_url_for_display, scrub_web_raw_body_excerpt},
+    error::{SsrfViolationKind, WebToolError, scrub_url_for_display, scrub_web_raw_body_excerpt},
     http::{FetchRedirectPolicy, HttpMethod, SafeHttpClient, redact_headers_for_debug},
     search::SearchRecency,
     ssrf::SsrfGuard,
@@ -131,7 +131,9 @@ impl SearchHttpReply {
 /// Unified transport supplied to every [`crate::search::SearchProviderAdapter`].
 ///
 /// - Requests carrying a [`SecretInjection`] (`SecretHandleId`) MUST go through
-///   [`HttpCredentialBroker`] (fail closed if no broker is attached).
+///   [`HttpCredentialBroker::execute_http_pinned`] with the validated socket addresses from
+///   [`SsrfGuard`] (fail closed if no broker is attached or the broker does not support DNS
+///   pinning).
 /// - Every outbound URL is validated through [`SsrfGuard`] BEFORE leaving the process.
 /// - Keyless requests (e.g. `DuckDuckGo` HTML/Lite or unauthenticated `SearXNG`) use
 ///   [`SafeHttpClient`] (with SSRF + redirect guards and injectable [`crate::http::WebHttpClient`]).
@@ -212,8 +214,9 @@ impl SearchTransport {
         self.http.guard()
     }
 
-    /// Execute an outbound search HTTP request, enforcing SSRF validation and brokered
-    /// [`SecretHandleId`] injection when `request.secret` is `Some(_)`.
+    /// Execute an outbound search HTTP request, enforcing SSRF validation, DNS pinning via
+    /// [`HttpCredentialBroker::execute_http_pinned`], and brokered [`SecretHandleId`] injection
+    /// when `request.secret` is `Some(_)`.
     pub async fn send(
         &self,
         request: SearchHttpRequest<'_>,
@@ -233,7 +236,7 @@ impl SearchTransport {
         if let Some(injection) = secret {
             // Always enforce SSRF + DNS checks with a strict timeout before dispatching
             // (even for custom SearXNG/Firecrawl endpoints).
-            let _validated = tokio::time::timeout(
+            let validated = tokio::time::timeout(
                 effective_timeout,
                 self.http.guard().validate_and_resolve(&url),
             )
@@ -244,6 +247,16 @@ impl SearchTransport {
                     effective_timeout.as_millis()
                 ))
             })??;
+
+            if validated.pinned_addrs.is_empty() {
+                return Err(WebToolError::ssrf(
+                    SsrfViolationKind::DnsResolutionFailed,
+                    format!(
+                        "SSRF guard produced no pinned addresses for `{}`",
+                        validated.host
+                    ),
+                ));
+            }
 
             let broker = self.broker.as_ref().ok_or_else(|| {
                 WebToolError::Sdk(SdkError::CapabilityDenied(format!(
@@ -273,7 +286,9 @@ impl SearchTransport {
                 capability_epoch: epochs.capability_epoch,
             };
 
-            let resp = broker.execute_http(broker_req).await?;
+            let resp = broker
+                .execute_http_pinned(broker_req, &validated.pinned_addrs)
+                .await?;
             let resp_headers = resp.headers.into_iter().collect();
             return Ok(SearchHttpReply {
                 status: resp.status,
