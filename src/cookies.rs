@@ -269,6 +269,19 @@ impl SessionCookieJar {
             return None;
         }
 
+        // When the cookies do not all fit, those of this host come first. A sibling host can set
+        // cookies for the parent domain, and must not push out the session of this host.
+        matching.sort_by_key(|cookie| (!cookie.host_only, cookie.inserted_seq));
+        let mut header_len = 0;
+        matching.retain(|cookie| {
+            let pair_len = cookie.name.len() + "=; ".len() + cookie.value.len();
+            let fits = header_len + pair_len <= MAX_REQUEST_COOKIE_BYTES;
+            if fits {
+                header_len += pair_len;
+            }
+            fits
+        });
+
         // RFC 6265 §5.4: longer paths first, then earlier creation order.
         matching.sort_by(|left, right| {
             right
@@ -278,15 +291,11 @@ impl SessionCookieJar {
                 .then_with(|| left.inserted_seq.cmp(&right.inserted_seq))
         });
 
-        let mut header = String::new();
+        let mut header = String::with_capacity(header_len);
         for cookie in matching {
-            let separator = if header.is_empty() { "" } else { "; " };
-            let pair_len = separator.len() + cookie.name.len() + 1 + cookie.value.len();
-            if header.len() + pair_len > MAX_REQUEST_COOKIE_BYTES {
-                continue;
+            if !header.is_empty() {
+                header.push_str("; ");
             }
-
-            header.push_str(separator);
             header.push_str(&cookie.name);
             header.push('=');
             header.push_str(&cookie.value);
@@ -389,7 +398,7 @@ fn parse_set_cookie(
         match attr_name.as_str() {
             "domain" => {
                 if let Some(val) = attr_val {
-                    let cleaned = val.trim_start_matches('.').to_ascii_lowercase();
+                    let cleaned = val.strip_prefix('.').unwrap_or(val).to_ascii_lowercase();
                     if !cleaned.is_empty() {
                         domain_attr = Some(cleaned);
                     }
@@ -455,11 +464,12 @@ fn resolve_cookie_domain(domain_attr: Option<String>, req_host: &str) -> Option<
         return Some((req_host.to_owned(), true));
     };
 
-    // Unrelated sites share a public suffix such as `com`, `co.uk` or `github.io`. Only a host that
-    // is a public suffix itself may name one, and then the cookie stays on that host.
+    // Unrelated sites share the public suffix of a host, such as `com`, `co.uk` or
+    // `s3.amazonaws.com`, and also every parent of it, such as `amazonaws.com`. Only a host that is
+    // a public suffix itself may name one, and then the cookie stays on that host.
     // The list has no trailing dots, but `com.` names the same suffix.
-    let undotted = domain.trim_end_matches('.');
-    if psl::suffix_str(undotted) == Some(undotted) {
+    let suffix_len = psl::suffix_str(req_host.trim_end_matches('.')).map_or(0, str::len);
+    if domain.trim_end_matches('.').len() <= suffix_len {
         return (domain == req_host).then_some((domain, true));
     }
 
@@ -819,6 +829,17 @@ mod tests {
             ("attacker.co.uk", "victim.co.uk", "co.uk"),
             ("attacker.co.uk.", "victim.co.uk.", "co.uk."),
             ("attacker.github.io", "victim.github.io", "github.io"),
+            // The parents of these suffixes are not on the list themselves.
+            (
+                "attacker.s3.amazonaws.com",
+                "victim.s3.amazonaws.com",
+                "amazonaws.com",
+            ),
+            (
+                "attacker.us-east-1.compute.amazonaws.com",
+                "victim.us-east-1.compute.amazonaws.com",
+                "compute.amazonaws.com",
+            ),
         ] {
             let jar = SessionCookieJar::new();
             let attacker_url = Url::parse(&format!("https://{attacker}/")).unwrap();
@@ -854,5 +875,35 @@ mod tests {
         let header = jar.cookie_header_for(&url).unwrap();
         assert!(header.len() <= MAX_REQUEST_COOKIE_BYTES);
         assert!(header.ends_with("; session=1"));
+    }
+
+    #[test]
+    fn sibling_cookies_do_not_push_out_the_session_of_a_host() {
+        let jar = SessionCookieJar::new();
+        let sibling = Url::parse("https://sibling.example.com/").unwrap();
+        let victim = Url::parse("https://victim.example.com/").unwrap();
+        let filler = "x".repeat(3_900);
+        for name in ["a", "b"] {
+            let cookie = format!("{name}={filler}; Path=/; Domain=example.com");
+            jar.store_from_headers(&sibling, [cookie.as_str()]);
+        }
+
+        let session = format!("session={}", "s".repeat(500));
+        jar.store_from_headers(&victim, [session.as_str()]);
+
+        assert!(jar.cookie_header_for(&victim).unwrap().contains(&session));
+    }
+
+    #[test]
+    fn domain_attribute_loses_only_one_leading_dot() {
+        let jar = SessionCookieJar::new();
+        let url = Url::parse("https://app.example.com/").unwrap();
+
+        jar.store_from_headers(
+            &url,
+            ["one=1; Domain=.example.com", "two=2; Domain=..example.com"],
+        );
+
+        assert_eq!(jar.cookie_header_for(&url).as_deref(), Some("one=1"));
     }
 }
