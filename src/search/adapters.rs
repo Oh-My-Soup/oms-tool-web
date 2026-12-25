@@ -113,18 +113,18 @@ impl SearchHttpReply {
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("retry-after-ms"))
-            .and_then(|(_, value)| parse_retry_after_ms(value, cap));
+            .and_then(|(_, value)| parse_retry_after_ms(value));
         let from_std = self
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .and_then(|(_, value)| parse_retry_after(value, now_unix_ms, cap));
+            .and_then(|(_, value)| parse_retry_after(value, now_unix_ms));
         let best = match (from_ms, from_std) {
             (Some(left), Some(right)) => Some(left.max(right)),
             (Some(delay), None) | (None, Some(delay)) => Some(delay),
             (None, None) => None,
         }?;
-        u64::try_from(best.as_millis()).ok()
+        u64::try_from(best.min(cap).as_millis()).ok()
     }
 }
 
@@ -274,6 +274,12 @@ impl SearchTransport {
             };
 
             let resp = broker.execute_http(broker_req).await?;
+            if resp.body.len() > MAX_SEARCH_RESPONSE_BYTES {
+                return Err(WebToolError::MalformedResponse(format!(
+                    "search response exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
+                )));
+            }
+
             let resp_headers = resp.headers.into_iter().collect();
             return Ok(SearchHttpReply {
                 status: resp.status,
@@ -396,4 +402,86 @@ pub(super) fn parse_base_url(raw: &str, provider: &str) -> Result<Url, WebToolEr
         )));
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use oms_contracts::HttpBrokerResponse;
+
+    use super::*;
+    use crate::ssrf::SsrfPolicy;
+
+    /// Broker that answers every request with a body of this many spaces.
+    struct FixedSizeBroker(usize);
+
+    #[async_trait]
+    impl HttpCredentialBroker for FixedSizeBroker {
+        async fn execute_http(
+            &self,
+            req: HttpBrokerRequest,
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            Ok(HttpBrokerResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: vec![b' '; self.0],
+                final_url: req.url,
+                redirect_count: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn brokered_search_replies_over_the_size_limit_are_refused() {
+        let secret = SecretInjection::bearer(SecretHandleId::new("search-key").unwrap());
+
+        for (body_len, accepted) in [
+            (MAX_SEARCH_RESPONSE_BYTES, true),
+            (MAX_SEARCH_RESPONSE_BYTES + 1, false),
+        ] {
+            let http = SafeHttpClient::new(SsrfGuard::new(SsrfPolicy::strict())).unwrap();
+            let transport =
+                SearchTransport::new(Some(Arc::new(FixedSizeBroker(body_len))), Arc::new(http));
+            let reply = transport
+                .send(SearchHttpRequest {
+                    method: HttpMethod::Get,
+                    url: Url::parse("https://93.184.216.34/search").unwrap(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    secret: Some(&secret),
+                    timeout_ms: 1_000,
+                    epochs: SearchFencingEpochs::default(),
+                })
+                .await;
+            assert_eq!(reply.is_ok(), accepted, "{body_len}");
+        }
+    }
+
+    #[test]
+    fn search_http_reply_retry_after_ms_clamps_unclamped_headers_to_cooldown_cap() {
+        let cap_ms = crate::search::MAX_RATE_LIMIT_COOLDOWN_MS;
+        let reply = SearchHttpReply {
+            status: 429,
+            headers: vec![("Retry-After".to_owned(), "12".to_owned())],
+            body: Vec::new(),
+        };
+        assert_eq!(reply.retry_after_ms(1_700_000_000_000), Some(12_000));
+
+        let oversized_std = SearchHttpReply {
+            status: 429,
+            headers: vec![("Retry-After".to_owned(), "9999999".to_owned())],
+            body: Vec::new(),
+        };
+        assert_eq!(
+            oversized_std.retry_after_ms(1_700_000_000_000),
+            Some(cap_ms)
+        );
+
+        let oversized_ms = SearchHttpReply {
+            status: 429,
+            headers: vec![("retry-after-ms".to_owned(), "999999999".to_owned())],
+            body: Vec::new(),
+        };
+        assert_eq!(oversized_ms.retry_after_ms(1_700_000_000_000), Some(cap_ms));
+    }
 }

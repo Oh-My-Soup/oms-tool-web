@@ -7,7 +7,7 @@ Opt-in SSRF-safe URL reader (`fetch`) and unified multi-provider `web_search` to
 ### `fetch` (`FetchTool`)
 - **Strict URL & DNS SSRF Protection**: Allows only `http` / `https`, rejects embedded userinfo (`user:pass@host`), resolves DNS fail-closed while blocking loopback (`127.0.0.0/8`, `::1`), RFC 1918 private ranges, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), multicast, unspecified, reserved ranges, and IPv4-mapped / tunnel IPv6 bypasses, pins validated socket addresses against DNS rebinding, and re-validates every HTTP redirect hop (default cap `<= 5`).
 - **Pure-Rust HTML-to-Markdown Readability Converter**: Strips `<script>`, `<style>`, `<nav>`, `<noscript>`, decodes named/decimal/hex HTML entities, and preserves headings, links, fenced code blocks, lists, blockquotes, and GFM tables.
-- **Bounded Session Cookie Jar**: Enforces `Domain`, `Path`, `Secure`, `HttpOnly`, deterministic expiry, and entry caps with redacted `Debug` output.
+- **Bounded Session Cookie Jar**: Enforces `Domain`, `Path`, `Secure`, `HttpOnly`, `__Host-` and `__Secure-` name prefixes, public suffixes, deterministic expiry, and entry caps with redacted `Debug` output.
 - **Selectors & Site Handlers**: Supports `:raw`, `:N-M`, `:N+K`, `:N-`, and `:-N` selectors plus structured normalizers for GitHub, GitLab, arXiv, crates.io, docs.rs, npm, PyPI, MDN, StackOverflow, Wikipedia, IETF RFC, NVD, and OSV.
 
 ### `web_search` (`WebSearchTool`)
