@@ -23,6 +23,10 @@ pub const MAX_COOKIES_PER_DOMAIN: usize = 50;
 /// Maximum byte length of a single `Set-Cookie` header value accepted (`CS-37`).
 pub const MAX_COOKIE_HEADER_BYTES: usize = 4096;
 
+/// Longest `Cookie` header sent with one request (`CS-37`). Common servers refuse a header line of
+/// more than 8 KiB, and one site must not be able to push another one over that limit.
+const MAX_REQUEST_COOKIE_BYTES: usize = 8_000;
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CookieKey {
     host_only: bool,
@@ -265,6 +269,19 @@ impl SessionCookieJar {
             return None;
         }
 
+        // When the cookies do not all fit, those of this host come first. A sibling host can set
+        // cookies for the parent domain, and must not push out the session of this host.
+        matching.sort_by_key(|cookie| (!cookie.host_only, cookie.inserted_seq));
+        let mut header_len = 0;
+        matching.retain(|cookie| {
+            let pair_len = cookie.name.len() + "=; ".len() + cookie.value.len();
+            let fits = header_len + pair_len <= MAX_REQUEST_COOKIE_BYTES;
+            if fits {
+                header_len += pair_len;
+            }
+            fits
+        });
+
         // RFC 6265 §5.4: longer paths first, then earlier creation order.
         matching.sort_by(|left, right| {
             right
@@ -274,11 +291,16 @@ impl SessionCookieJar {
                 .then_with(|| left.inserted_seq.cmp(&right.inserted_seq))
         });
 
-        let pairs: Vec<String> = matching
-            .into_iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect();
-        Some(pairs.join("; "))
+        let mut header = String::with_capacity(header_len);
+        for cookie in matching {
+            if !header.is_empty() {
+                header.push_str("; ");
+            }
+            header.push_str(&cookie.name);
+            header.push('=');
+            header.push_str(&cookie.value);
+        }
+        Some(header)
     }
 }
 
@@ -346,11 +368,13 @@ fn parse_set_cookie(
     let name = raw_name.trim();
     let value = raw_value.trim();
 
+    // A value outside ASCII cannot be sent back: the HTTP client refuses the whole request, so one
+    // such cookie would block every later request to its domain.
     if name.is_empty()
         || name
             .bytes()
             .any(|byte| byte <= 0x20 || byte >= 0x7f || matches!(byte, b';' | b',' | b'='))
-        || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        || value.bytes().any(|byte| !(0x20..0x7f).contains(&byte))
     {
         return None;
     }
@@ -374,7 +398,7 @@ fn parse_set_cookie(
         match attr_name.as_str() {
             "domain" => {
                 if let Some(val) = attr_val {
-                    let cleaned = val.trim_start_matches('.').to_ascii_lowercase();
+                    let cleaned = val.strip_prefix('.').unwrap_or(val).to_ascii_lowercase();
                     if !cleaned.is_empty() {
                         domain_attr = Some(cleaned);
                     }
@@ -405,17 +429,8 @@ fn parse_set_cookie(
         }
     }
 
-    let (domain, host_only) = match domain_attr {
-        Some(attr_domain) => {
-            // Reject single-label public suffixes (e.g. `Domain=com`) and non-matching hosts.
-            if !attr_domain.contains('.') || !domain_matches(req_host, &attr_domain) {
-                return None;
-            }
-            (attr_domain, false)
-        }
-        None => (req_host.to_owned(), true),
-    };
-
+    let (domain, host_only) = resolve_cookie_domain(domain_attr, req_host)?;
+    let has_path_attr = path_attr.is_some();
     let path = path_attr.unwrap_or_else(|| default_cookie_path(req_path));
 
     // Per RFC 6265 §5.3, `Max-Age` takes precedence over `Expires`.
@@ -428,7 +443,7 @@ fn parse_set_cookie(
         None => expires_ms,
     };
 
-    Some(StoredCookie {
+    let cookie = StoredCookie {
         name: name.to_owned(),
         value: value.to_owned(),
         domain,
@@ -438,7 +453,43 @@ fn parse_set_cookie(
         http_only,
         expires_at_ms,
         inserted_seq: 0,
-    })
+    };
+    keeps_prefix_promise(&cookie, has_path_attr).then_some(cookie)
+}
+
+/// Return the domain of a cookie and whether only that exact host gets it back, or `None` when
+/// `req_host` may not set a cookie for `domain_attr`.
+fn resolve_cookie_domain(domain_attr: Option<String>, req_host: &str) -> Option<(String, bool)> {
+    let Some(domain) = domain_attr else {
+        return Some((req_host.to_owned(), true));
+    };
+
+    // Unrelated sites share the public suffix of a host, such as `com`, `co.uk` or
+    // `s3.amazonaws.com`, and also every parent of it, such as `amazonaws.com`. Only a host that is
+    // a public suffix itself may name one, and then the cookie stays on that host.
+    // The list has no trailing dots, but `com.` names the same suffix.
+    let suffix_len = psl::suffix_str(req_host.trim_end_matches('.')).map_or(0, str::len);
+    if domain.trim_end_matches('.').len() <= suffix_len {
+        return (domain == req_host).then_some((domain, true));
+    }
+
+    domain_matches(req_host, &domain).then_some((domain, false))
+}
+
+/// Whether `cookie` was set the way its name claims (RFC 6265bis, section 5.7). Servers trust the
+/// prefixes `__Secure-` and `__Host-` to rule out cookies from plain HTTP and from sibling hosts.
+fn keeps_prefix_promise(cookie: &StoredCookie, has_path_attr: bool) -> bool {
+    let has_prefix = |prefix: &str| {
+        cookie
+            .name
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+
+    if has_prefix("__Host-") {
+        return cookie.secure && cookie.host_only && has_path_attr && cookie.path == "/";
+    }
+    cookie.secure || !has_prefix("__Secure-")
 }
 
 fn evict_expired(entries: &mut BTreeMap<CookieKey, StoredCookie>, now_ms: u64) {
@@ -725,5 +776,134 @@ mod tests {
         let meta = jar.metadata_for(&sub_url);
         assert_eq!(meta.len(), 1);
         assert!(meta[0].expires_at_ms.is_some());
+    }
+
+    #[test]
+    fn cookie_values_that_cannot_be_sent_back_are_not_stored() {
+        let jar = SessionCookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+
+        jar.store_from_headers(&url, ["good=1", "utf8=caf\u{e9}", "lossy=\u{fffd}"]);
+
+        let header = jar.cookie_header_for(&url).unwrap();
+        assert!(reqwest::header::HeaderValue::from_str(&header).is_ok());
+        assert_eq!(header, "good=1");
+    }
+
+    #[test]
+    fn prefixed_cookies_need_the_attributes_that_their_name_promises() {
+        let jar = SessionCookieJar::new();
+        let https = Url::parse("https://app.example.com/").unwrap();
+        let http = Url::parse("http://app.example.com/").unwrap();
+
+        jar.store_from_headers(&http, ["__Secure-a=http; Path=/", "__Host-a=http; Path=/"]);
+        jar.store_from_headers(
+            &https,
+            [
+                "__secure-b=no-secure; Path=/",
+                "__Host-c=domain; Secure; Path=/; Domain=example.com",
+                "__Host-d=no-path; Secure",
+                "__host-e=no-secure; Path=/",
+            ],
+        );
+        assert_eq!(jar.cookie_header_for(&https), None);
+
+        jar.store_from_headers(
+            &https,
+            [
+                "__Secure-ok=1; Secure; Path=/; Domain=example.com",
+                "__Host-ok=2; Secure; Path=/",
+            ],
+        );
+        assert_eq!(
+            jar.cookie_header_for(&https).as_deref(),
+            Some("__Secure-ok=1; __Host-ok=2")
+        );
+    }
+
+    #[test]
+    fn cookies_for_a_public_suffix_do_not_reach_other_sites() {
+        for (attacker, victim, suffix) in [
+            ("attacker.com", "victim.com", "com"),
+            ("attacker.com.", "victim.com.", "com."),
+            ("attacker.co.uk", "victim.co.uk", "co.uk"),
+            ("attacker.co.uk.", "victim.co.uk.", "co.uk."),
+            ("attacker.github.io", "victim.github.io", "github.io"),
+            // The parents of these suffixes are not on the list themselves.
+            (
+                "attacker.s3.amazonaws.com",
+                "victim.s3.amazonaws.com",
+                "amazonaws.com",
+            ),
+            (
+                "attacker.us-east-1.compute.amazonaws.com",
+                "victim.us-east-1.compute.amazonaws.com",
+                "compute.amazonaws.com",
+            ),
+        ] {
+            let jar = SessionCookieJar::new();
+            let attacker_url = Url::parse(&format!("https://{attacker}/")).unwrap();
+            let victim_url = Url::parse(&format!("https://{victim}/")).unwrap();
+
+            let cookie = format!("sid=injected; Path=/; Domain={suffix}");
+            jar.store_from_headers(&attacker_url, [cookie.as_str()]);
+
+            assert_eq!(jar.cookie_header_for(&victim_url), None, "{suffix}");
+        }
+
+        // A host that is a public suffix itself may name itself, but does not reach its subdomains.
+        let jar = SessionCookieJar::new();
+        let suffix_url = Url::parse("https://github.io/").unwrap();
+        let site_url = Url::parse("https://victim.github.io/").unwrap();
+        jar.store_from_headers(&suffix_url, ["own=1; Domain=github.io"]);
+        assert_eq!(jar.cookie_header_for(&suffix_url).as_deref(), Some("own=1"));
+        assert_eq!(jar.cookie_header_for(&site_url), None);
+    }
+
+    #[test]
+    fn cookie_header_leaves_out_cookies_that_would_make_it_too_long() {
+        let jar = SessionCookieJar::new();
+        let url = Url::parse("https://app.example.com/").unwrap();
+        let filler = "x".repeat(3_900);
+        let large: Vec<String> = (0..5)
+            .map(|index| format!("large{index}={filler}; Domain=example.com"))
+            .collect();
+
+        jar.store_from_headers(&url, large.iter().map(String::as_str));
+        jar.store_from_headers(&url, ["session=1"]);
+
+        let header = jar.cookie_header_for(&url).unwrap();
+        assert!(header.len() <= MAX_REQUEST_COOKIE_BYTES);
+        assert!(header.ends_with("; session=1"));
+    }
+
+    #[test]
+    fn sibling_cookies_do_not_push_out_the_session_of_a_host() {
+        let jar = SessionCookieJar::new();
+        let sibling = Url::parse("https://sibling.example.com/").unwrap();
+        let victim = Url::parse("https://victim.example.com/").unwrap();
+        let filler = "x".repeat(3_900);
+        for name in ["a", "b"] {
+            let cookie = format!("{name}={filler}; Path=/; Domain=example.com");
+            jar.store_from_headers(&sibling, [cookie.as_str()]);
+        }
+
+        let session = format!("session={}", "s".repeat(500));
+        jar.store_from_headers(&victim, [session.as_str()]);
+
+        assert!(jar.cookie_header_for(&victim).unwrap().contains(&session));
+    }
+
+    #[test]
+    fn domain_attribute_loses_only_one_leading_dot() {
+        let jar = SessionCookieJar::new();
+        let url = Url::parse("https://app.example.com/").unwrap();
+
+        jar.store_from_headers(
+            &url,
+            ["one=1; Domain=.example.com", "two=2; Domain=..example.com"],
+        );
+
+        assert_eq!(jar.cookie_header_for(&url).as_deref(), Some("one=1"));
     }
 }

@@ -233,7 +233,7 @@ impl RenderContext<'_> {
         }
     }
 
-    fn render_nodes(&mut self, nodes: &[Node], depth: usize) {
+    fn render_nodes<'node>(&mut self, nodes: impl IntoIterator<Item = &'node Node>, depth: usize) {
         if depth > MAX_DOM_DEPTH || self.truncated {
             return;
         }
@@ -432,7 +432,11 @@ impl RenderContext<'_> {
         }
     }
 
-    fn render_inline_string(&self, children: &[Node], depth: usize) -> String {
+    fn render_inline_string<'node>(
+        &self,
+        children: impl IntoIterator<Item = &'node Node>,
+        depth: usize,
+    ) -> String {
         let mut sub = RenderContext {
             base_url: self.base_url,
             mode: self.mode,
@@ -555,18 +559,18 @@ impl RenderContext<'_> {
         };
 
         // Separate nested lists so they render cleanly underneath this item.
-        let mut inline_nodes: Vec<Node> = Vec::new();
+        let mut inline_nodes: Vec<&Node> = Vec::new();
         let mut nested_lists: Vec<&Element> = Vec::new();
         for child in &elem.children {
             match child {
                 Node::Element(child_elem) if matches!(child_elem.tag.as_str(), "ul" | "ol") => {
                     nested_lists.push(child_elem);
                 }
-                other => inline_nodes.push(other.clone()),
+                other => inline_nodes.push(other),
             }
         }
 
-        let item_text = self.render_inline_string(&inline_nodes, depth);
+        let item_text = self.render_inline_string(inline_nodes, depth);
         let collapsed = item_text
             .lines()
             .map(str::trim)
