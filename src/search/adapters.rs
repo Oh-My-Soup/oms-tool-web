@@ -230,21 +230,21 @@ impl SearchTransport {
 
         let effective_timeout = Duration::from_millis(timeout_ms.max(1));
 
-        // Always enforce SSRF + DNS checks with a strict timeout before dispatching
-        // (even for custom SearXNG/Firecrawl endpoints).
-        let _validated = tokio::time::timeout(
-            effective_timeout,
-            self.http.guard().validate_and_resolve(&url),
-        )
-        .await
-        .map_err(|_| {
-            WebToolError::TimedOut(format!(
-                "search DNS resolution timed out after {}ms",
-                effective_timeout.as_millis()
-            ))
-        })??;
-
         if let Some(injection) = secret {
+            // Always enforce SSRF + DNS checks with a strict timeout before dispatching
+            // (even for custom SearXNG/Firecrawl endpoints).
+            let _validated = tokio::time::timeout(
+                effective_timeout,
+                self.http.guard().validate_and_resolve(&url),
+            )
+            .await
+            .map_err(|_| {
+                WebToolError::TimedOut(format!(
+                    "search DNS resolution timed out after {}ms",
+                    effective_timeout.as_millis()
+                ))
+            })??;
+
             let broker = self.broker.as_ref().ok_or_else(|| {
                 WebToolError::Sdk(SdkError::CapabilityDenied(format!(
                     "credential broker required for secret handle `{}`",

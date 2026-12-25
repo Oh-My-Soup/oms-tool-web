@@ -1205,3 +1205,134 @@ async fn search_broker_rejects_stale_fencing_epochs_and_redacts_secrets_in_reque
 
     server.abort();
 }
+
+#[test]
+fn wide_truncated_html_table_stops_immediately_without_padding_remaining_rows() {
+    use oms_tool_web::{HtmlConversionMode, HtmlToMarkdownOptions, html_to_markdown};
+
+    // Verify normal ragged tables still pad trailing columns cleanly.
+    let ragged = "<html><body><main><table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td></tr></table></main></body></html>";
+    let converted_ragged = html_to_markdown(
+        ragged,
+        &HtmlToMarkdownOptions {
+            base_url: None,
+            mode: HtmlConversionMode::Full,
+            max_output_bytes: 1024,
+        },
+    );
+    assert!(!converted_ragged.truncated);
+    assert!(converted_ragged.markdown.contains("| A | B | C |"));
+    assert!(converted_ragged.markdown.contains("| --- | --- | --- |"));
+    assert!(converted_ragged.markdown.contains("| 1 |  |  |"));
+
+    // Pathological wide table (~130 KiB HTML, < MAX_DOM_NODES): 16,000 header columns +
+    // 8,300 1-cell rows must stop as soon as `max_output_bytes` is reached instead of
+    // padding and joining all 8,300 rows to 16,000 columns.
+    let mut html = String::with_capacity(140 * 1024);
+    html.push_str("<html><body><main><table><tr>");
+    for _ in 0..16_000 {
+        html.push_str("<th>c</th>");
+    }
+    html.push_str("</tr>");
+    for _ in 0..8_300 {
+        html.push_str("<tr><td>x</td></tr>");
+    }
+    html.push_str("</table></main></body></html>");
+
+    let start = std::time::Instant::now();
+    let converted = html_to_markdown(
+        &html,
+        &HtmlToMarkdownOptions {
+            base_url: None,
+            mode: HtmlConversionMode::Full,
+            max_output_bytes: 2_048,
+        },
+    );
+    assert!(converted.truncated);
+    assert!(converted.markdown.len() <= 2_048);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "wide truncated table took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn keyless_search_transport_resolves_dns_once_and_pins_resolved_addr() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use async_trait::async_trait;
+    use oms_tool_web::{
+        DnsResolver, HttpMethod, SearchHttpRequest, WebHttpClient, WebHttpResponse, WebToolError,
+    };
+
+    #[derive(Debug)]
+    struct CountingResolver {
+        calls: Arc<AtomicUsize>,
+        ip: IpAddr,
+    }
+
+    #[async_trait]
+    impl DnsResolver for CountingResolver {
+        async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, WebToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![SocketAddr::new(self.ip, port)])
+        }
+    }
+
+    struct CapturingClient {
+        pinned: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    }
+
+    #[async_trait]
+    impl WebHttpClient for CapturingClient {
+        async fn send(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebToolError> {
+            *self.pinned.lock().unwrap() = request.pinned_addrs;
+            Ok(WebHttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: b"{}".to_vec(),
+                truncated: false,
+            })
+        }
+    }
+
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let pinned_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let resolver = Arc::new(CountingResolver {
+        calls: Arc::clone(&dns_calls),
+        ip: pinned_ip,
+    });
+    let captured_pinned = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = Arc::new(CapturingClient {
+        pinned: Arc::clone(&captured_pinned),
+    });
+
+    let guard = SsrfGuard::with_resolver(SsrfPolicy::strict(), resolver);
+    let safe_http = Arc::new(SafeHttpClient::with_transport(guard, client));
+    let transport = SearchTransport::keyless_only(safe_http);
+
+    let reply = transport
+        .send(SearchHttpRequest {
+            method: HttpMethod::Get,
+            url: url::Url::parse("https://search.example.com/query").unwrap(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            secret: None,
+            timeout_ms: 5_000,
+            epochs: SearchFencingEpochs::default(),
+        })
+        .await
+        .expect("keyless search succeeds");
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        dns_calls.load(Ordering::SeqCst),
+        1,
+        "keyless SearchTransport::send must perform DNS resolution exactly once"
+    );
+    assert_eq!(
+        *captured_pinned.lock().unwrap(),
+        vec![SocketAddr::new(pinned_ip, 443)]
+    );
+}

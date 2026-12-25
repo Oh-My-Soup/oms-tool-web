@@ -588,6 +588,9 @@ impl RenderContext<'_> {
     }
 
     fn render_table(&mut self, table: &Element, depth: usize) {
+        if self.truncated {
+            return;
+        }
         let mut rows: Vec<(bool, Vec<String>)> = Vec::new();
         collect_table_rows(&table.children, self, &mut rows, false, depth);
 
@@ -602,26 +605,57 @@ impl RenderContext<'_> {
 
         self.ensure_blank_line();
 
-        let (first_is_header, first_cells) = rows.remove(0);
-        let header_cells = pad_row(first_cells, col_count);
-        self.push_str("| ");
-        self.push_str(&header_cells.join(" | "));
-        self.push_str(" |\n");
+        let mut iter = rows.into_iter();
+        if let Some((first_is_header, first_cells)) = iter.next() {
+            // If the first row wasn't explicitly a header row, we still promoted it as GFM header.
+            let _ = first_is_header;
+            self.push_table_row(&first_cells, col_count);
+            if self.truncated {
+                return;
+            }
+            self.push_table_separator(col_count);
+            if self.truncated {
+                return;
+            }
+        }
 
-        let separator = vec!["---"; col_count].join(" | ");
-        self.push_str("| ");
-        self.push_str(&separator);
-        self.push_str(" |\n");
-
-        // If the first row wasn't explicitly a header row, we still promoted it as GFM header.
-        let _ = first_is_header;
-        for (_, row_cells) in rows {
-            let padded = pad_row(row_cells, col_count);
-            self.push_str("| ");
-            self.push_str(&padded.join(" | "));
-            self.push_str(" |\n");
+        for (_, row_cells) in iter {
+            if self.truncated {
+                break;
+            }
+            self.push_table_row(&row_cells, col_count);
         }
         self.ensure_blank_line();
+    }
+
+    fn push_table_row(&mut self, cells: &[String], col_count: usize) {
+        self.push_str("| ");
+        for col in 0..col_count {
+            if self.truncated {
+                return;
+            }
+            if col > 0 {
+                self.push_str(" | ");
+            }
+            if let Some(cell) = cells.get(col) {
+                self.push_str(cell);
+            }
+        }
+        self.push_str(" |\n");
+    }
+
+    fn push_table_separator(&mut self, col_count: usize) {
+        self.push_str("| ");
+        for col in 0..col_count {
+            if self.truncated {
+                return;
+            }
+            if col > 0 {
+                self.push_str(" | ");
+            }
+            self.push_str("---");
+        }
+        self.push_str(" |\n");
     }
 }
 
@@ -671,13 +705,6 @@ fn collect_table_rows(
             _ => {}
         }
     }
-}
-
-fn pad_row(mut row: Vec<String>, width: usize) -> Vec<String> {
-    while row.len() < width {
-        row.push(String::new());
-    }
-    row
 }
 
 fn collect_plain_text(nodes: &[Node], depth: usize) -> String {
