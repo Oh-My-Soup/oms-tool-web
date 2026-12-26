@@ -35,6 +35,12 @@ redirect_policy = { mode = "deny_all" }
 
 [[interfaces.capabilities]]
 cap = "network_connect"
+origin = "https://mcp.exa.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
 origin = "https://api.perplexity.ai"
 protocol = "https"
 redirect_policy = { mode = "deny_all" }
