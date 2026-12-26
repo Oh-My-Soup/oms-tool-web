@@ -13,21 +13,26 @@ use std::{
 };
 
 use oms_contracts::{CapabilitySpec, SecretHandleId};
-use oms_sdk::HttpCredentialBroker;
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+pub use crate::exa::jsonrpc::MAX_SSE_EVENTS;
 use crate::{
     exa::{
         error::{
             ExaError, encode_json_bounded, sanitize_and_scrub_bounded, sanitize_and_scrub_url,
         },
+        jsonrpc::{
+            extract_mcp_error_text, parse_json_rpc_body, parse_sse_json_rpc_response,
+            sanitize_schema_value,
+        },
         normalize::{ExaNormalizationLimits, NormalizedExaPayload, normalize_exa_payload},
         ssrf::ExaSsrfGuard,
         transport::{
             ExaAuth, ExaCallContext, ExaHttpRequest, ExaHttpTransport, ExaTransportLimits,
-            required_exa_capabilities,
+            required_exa_capabilities, verify_exa_capabilities,
         },
     },
     http::{HttpMethod, canonical_origin_str},
@@ -38,6 +43,9 @@ pub const EXA_MCP_DEFAULT_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
 
 /// Canonical `CapabilitySpec::SecretUse` operation tag for `Exa` `MCP` requests.
 pub const EXA_MCP_SECRET_OPERATION: &str = "exa_mcp";
+
+/// `CapabilitySpec::SecretUse` operation tag emitted by [`crate::WebSearchTool`] for `Exa`.
+pub const EXA_WEB_SEARCH_SECRET_OPERATION: &str = "web_search:exa";
 
 /// `Exa` `MCP` tool name for web search.
 pub const EXA_MCP_TOOL_WEB_SEARCH: &str = "web_search_exa";
@@ -50,9 +58,6 @@ pub const EXA_MCP_TOOL_CODE_CONTEXT: &str = "get_code_context_exa";
 
 /// Hard cap on `MCP` tools returned by `tools/list` (`CS-37`).
 pub const MAX_MCP_TOOLS: usize = 128;
-
-/// Hard cap on `SSE` events scanned in one `MCP` response (`CS-37`).
-pub const MAX_SSE_EVENTS: usize = 1_024;
 
 /// Hard cap on `MCP` query byte length (`CS-37`).
 pub const MAX_MCP_QUERY_BYTES: usize = 4_096;
@@ -267,6 +272,11 @@ impl ExaMcpConfig {
     pub const fn auth(&self) -> Option<&ExaAuth> {
         self.auth.as_ref()
     }
+
+    /// Borrow the configured `CapabilitySpec::SecretUse` operation tag.
+    pub fn secret_operation(&self) -> &str {
+        &self.secret_operation
+    }
 }
 
 /// Fail-closed `JSON-RPC 2.0` `Exa` `MCP` client backed by [`ExaHttpTransport`].
@@ -321,13 +331,28 @@ impl ExaMcpClient {
         )
     }
 
+    /// Verify fail-closed that `granted_capabilities` satisfies this client's required
+    /// `NetworkConnect(RedirectPolicy::DenyAll)` and optional `SecretUse` capabilities.
+    pub fn verify_capabilities(
+        &self,
+        granted_capabilities: &[CapabilitySpec],
+    ) -> Result<(), SdkError> {
+        verify_exa_capabilities(
+            granted_capabilities,
+            &self.config.endpoint,
+            self.config.auth.as_ref(),
+            &self.config.secret_operation,
+        )
+    }
+
     /// Discover available tools via `JSON-RPC 2.0` `tools/list`.
     pub async fn list_tools(
         &self,
         call_ctx: ExaCallContext<'_>,
     ) -> Result<Vec<ExaMcpToolInfo>, ExaError> {
+        let accepted_ops = [self.config.secret_operation.as_str()];
         let result = self
-            .send_json_rpc("tools/list", json!({}), call_ctx, None)
+            .send_json_rpc("tools/list", json!({}), call_ctx, &accepted_ops, None)
             .await?;
         let Some(raw_tools) = result.get("tools").and_then(Value::as_array) else {
             return Err(ExaError::malformed_response(
@@ -381,6 +406,25 @@ impl ExaMcpClient {
         call_ctx: ExaCallContext<'_>,
         timeout_ms_override: Option<u64>,
     ) -> Result<NormalizedExaPayload, ExaError> {
+        let accepted_ops = [self.config.secret_operation.as_str()];
+        self.call_tool_with_operations(
+            tool_name,
+            arguments,
+            call_ctx,
+            &accepted_ops,
+            timeout_ms_override,
+        )
+        .await
+    }
+
+    async fn call_tool_with_operations(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        call_ctx: ExaCallContext<'_>,
+        accepted_operations: &[&str],
+        timeout_ms_override: Option<u64>,
+    ) -> Result<NormalizedExaPayload, ExaError> {
         validate_mcp_tool_name(tool_name)?;
         if !arguments.is_object() {
             return Err(ExaError::invalid_argument(
@@ -393,8 +437,20 @@ impl ExaMcpClient {
             "arguments": arguments,
         });
         let result = self
-            .send_json_rpc("tools/call", params, call_ctx, timeout_ms_override)
+            .send_json_rpc(
+                "tools/call",
+                params,
+                call_ctx,
+                accepted_operations,
+                timeout_ms_override,
+            )
             .await?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(ExaError::tool_error(
+                tool_name,
+                extract_mcp_error_text(&result),
+            ));
+        }
         Ok(normalize_exa_payload(
             &result,
             &self.config.normalization_limits,
@@ -406,6 +462,32 @@ impl ExaMcpClient {
         &self,
         request: &ExaMcpSearchRequest,
         call_ctx: ExaCallContext<'_>,
+    ) -> Result<NormalizedExaPayload, ExaError> {
+        let accepted_ops = [self.config.secret_operation.as_str()];
+        self.search_with_operations(request, call_ctx, &accepted_ops)
+            .await
+    }
+
+    /// Execute `web_search_exa` for [`crate::ExaMcpSearchAdapter`], accepting `SecretUse` grants
+    /// scoped to either this client's configured operation or [`EXA_WEB_SEARCH_SECRET_OPERATION`].
+    pub(super) async fn search_for_web_search(
+        &self,
+        request: &ExaMcpSearchRequest,
+        call_ctx: ExaCallContext<'_>,
+    ) -> Result<NormalizedExaPayload, ExaError> {
+        let accepted_ops = [
+            self.config.secret_operation.as_str(),
+            EXA_WEB_SEARCH_SECRET_OPERATION,
+        ];
+        self.search_with_operations(request, call_ctx, &accepted_ops)
+            .await
+    }
+
+    async fn search_with_operations(
+        &self,
+        request: &ExaMcpSearchRequest,
+        call_ctx: ExaCallContext<'_>,
+        accepted_operations: &[&str],
     ) -> Result<NormalizedExaPayload, ExaError> {
         let query = validate_bounded_query(&request.query, "search query")?;
         let num_results = request
@@ -430,10 +512,11 @@ impl ExaMcpClient {
             args.insert("contextMaxCharacters".to_owned(), json!(clamped));
         }
 
-        self.call_tool(
+        self.call_tool_with_operations(
             EXA_MCP_TOOL_WEB_SEARCH,
             Value::Object(args),
             call_ctx,
+            accepted_operations,
             request.timeout_ms,
         )
         .await
@@ -518,6 +601,7 @@ impl ExaMcpClient {
         method: &str,
         params: Value,
         call_ctx: ExaCallContext<'_>,
+        accepted_operations: &[&str],
         timeout_ms_override: Option<u64>,
     ) -> Result<Value, ExaError> {
         let request_id = self.allocate_request_id()?;
@@ -547,7 +631,7 @@ impl ExaMcpClient {
                 ],
                 body,
                 auth: self.config.auth.as_ref(),
-                required_operation: &self.config.secret_operation,
+                accepted_operations,
                 call_ctx,
                 timeout_ms_override,
             })
@@ -567,196 +651,6 @@ impl ExaMcpClient {
             parse_json_rpc_body(&response.body, &request_id)
         }
     }
-}
-
-fn parse_json_rpc_body(body: &[u8], expected_id: &str) -> Result<Value, ExaError> {
-    let payload: Value = serde_json::from_slice(body)
-        .map_err(|err| ExaError::malformed_response(format!("invalid JSON-RPC body: {err}")))?;
-    let mut saw_unmatched = false;
-    match select_json_rpc_response(&payload, expected_id, &mut saw_unmatched)? {
-        Some(matched) => Ok(matched),
-        None if saw_unmatched => Err(ExaError::malformed_response(
-            "MCP response ID did not match request ID",
-        )),
-        None => Err(ExaError::malformed_response(
-            "MCP response did not include a result or error",
-        )),
-    }
-}
-
-fn parse_sse_json_rpc_response(body: &[u8], expected_id: &str) -> Result<Value, ExaError> {
-    let text = std::str::from_utf8(body)
-        .map_err(|err| ExaError::malformed_response(format!("MCP SSE body is not UTF-8: {err}")))?;
-    let mut saw_unmatched = false;
-    let mut events_seen: usize = 0;
-    let mut current_data = Vec::new();
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !current_data.is_empty() {
-                events_seen = events_seen
-                    .checked_add(1)
-                    .ok_or_else(|| ExaError::capacity_exceeded("SSE event counter overflow"))?;
-                if events_seen > MAX_SSE_EVENTS {
-                    return Err(ExaError::capacity_exceeded(format!(
-                        "MCP SSE stream exceeded {MAX_SSE_EVENTS} events"
-                    )));
-                }
-                let joined = current_data.join("\n");
-                current_data.clear();
-                let trimmed = joined.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed == "[DONE]" {
-                    break;
-                }
-                let payload: Value = serde_json::from_str(trimmed).map_err(|err| {
-                    ExaError::malformed_response(format!("invalid JSON in MCP SSE event: {err}"))
-                })?;
-                if let Some(matched) =
-                    select_json_rpc_response(&payload, expected_id, &mut saw_unmatched)?
-                {
-                    return Ok(matched);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            current_data.push(rest.strip_prefix(' ').unwrap_or(rest));
-        }
-    }
-
-    if !current_data.is_empty() {
-        events_seen = events_seen
-            .checked_add(1)
-            .ok_or_else(|| ExaError::capacity_exceeded("SSE event counter overflow"))?;
-        if events_seen > MAX_SSE_EVENTS {
-            return Err(ExaError::capacity_exceeded(format!(
-                "MCP SSE stream exceeded {MAX_SSE_EVENTS} events"
-            )));
-        }
-        let joined = current_data.join("\n");
-        let trimmed = joined.trim();
-        if !trimmed.is_empty() && trimmed != "[DONE]" {
-            let payload: Value = serde_json::from_str(trimmed).map_err(|err| {
-                ExaError::malformed_response(format!("invalid JSON in MCP SSE event: {err}"))
-            })?;
-            if let Some(matched) =
-                select_json_rpc_response(&payload, expected_id, &mut saw_unmatched)?
-            {
-                return Ok(matched);
-            }
-        }
-    }
-
-    if saw_unmatched {
-        Err(ExaError::malformed_response(
-            "MCP response ID did not match request ID",
-        ))
-    } else {
-        Err(ExaError::malformed_response(
-            "MCP SSE response did not include a result or error",
-        ))
-    }
-}
-
-fn select_json_rpc_response(
-    payload: &Value,
-    expected_id: &str,
-    saw_unmatched: &mut bool,
-) -> Result<Option<Value>, ExaError> {
-    if let Some(batch) = payload.as_array() {
-        if batch.len() > MAX_SSE_EVENTS {
-            return Err(ExaError::capacity_exceeded(format!(
-                "JSON-RPC batch exceeded {MAX_SSE_EVENTS} messages"
-            )));
-        }
-        for message in batch {
-            if let Some(matched) = decode_single_json_rpc(message, expected_id, saw_unmatched)? {
-                return Ok(Some(matched));
-            }
-        }
-        return Ok(None);
-    }
-    decode_single_json_rpc(payload, expected_id, saw_unmatched)
-}
-
-fn decode_single_json_rpc(
-    message: &Value,
-    expected_id: &str,
-    saw_unmatched: &mut bool,
-) -> Result<Option<Value>, ExaError> {
-    let Some(obj) = message.as_object() else {
-        return Err(ExaError::malformed_response(
-            "JSON-RPC message must be a JSON object",
-        ));
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(ExaError::malformed_response(
-            "JSON-RPC message must declare `jsonrpc: \"2.0\"`",
-        ));
-    }
-
-    let has_result = obj.contains_key("result");
-    let has_error = obj.contains_key("error");
-
-    // Server-initiated notification or request (no result/error).
-    if let Some(method_val) = obj.get("method") {
-        if !method_val.is_string() || has_result || has_error {
-            return Err(ExaError::malformed_response(
-                "malformed JSON-RPC notification or request",
-            ));
-        }
-        return Ok(None);
-    }
-
-    if has_result == has_error {
-        return Err(ExaError::malformed_response(
-            "JSON-RPC response must contain exactly one of `result` or `error`",
-        ));
-    }
-
-    let Some(id_val) = obj.get("id") else {
-        return Err(ExaError::malformed_response(
-            "JSON-RPC response is missing `id`",
-        ));
-    };
-    let matches_id = match id_val {
-        Value::String(id_str) => id_str == expected_id,
-        Value::Number(num) => num.to_string() == expected_id,
-        _ => {
-            return Err(ExaError::malformed_response(
-                "JSON-RPC response `id` must be string or number",
-            ));
-        }
-    };
-    if !matches_id {
-        *saw_unmatched = true;
-        return Ok(None);
-    }
-
-    if let Some(err_val) = obj.get("error") {
-        let Some(err_obj) = err_val.as_object() else {
-            return Err(ExaError::malformed_response(
-                "JSON-RPC `error` field must be an object",
-            ));
-        };
-        let Some(code) = err_obj.get("code").and_then(Value::as_i64) else {
-            return Err(ExaError::malformed_response(
-                "JSON-RPC `error.code` must be an integer",
-            ));
-        };
-        let Some(message) = err_obj.get("message").and_then(Value::as_str) else {
-            return Err(ExaError::malformed_response(
-                "JSON-RPC `error.message` must be a string",
-            ));
-        };
-        return Err(ExaError::json_rpc(code, message));
-    }
-
-    Ok(obj.get("result").cloned())
 }
 
 fn validate_mcp_tool_name(name: &str) -> Result<(), ExaError> {
@@ -789,46 +683,6 @@ fn validate_bounded_query<'a>(raw: &'a str, label: &str) -> Result<&'a str, ExaE
         )));
     }
     Ok(trimmed)
-}
-
-fn sanitize_schema_value(value: &Value, depth: usize, budget: &mut usize) -> Option<Value> {
-    if depth >= 16 || *budget == 0 {
-        return None;
-    }
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
-        Value::String(raw) => {
-            let cap = (*budget).min(1_024);
-            let (clean, _) = sanitize_and_scrub_bounded(raw, cap);
-            *budget = budget.saturating_sub(clean.len());
-            Some(Value::String(clean))
-        }
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len().min(64));
-            for entry in items.iter().take(64) {
-                if let Some(clean) = sanitize_schema_value(entry, depth.saturating_add(1), budget) {
-                    out.push(clean);
-                }
-            }
-            Some(Value::Array(out))
-        }
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len().min(64));
-            for (key, val) in map.iter().take(64) {
-                let cap = (*budget).min(128);
-                let (clean_key, _) = sanitize_and_scrub_bounded(key, cap);
-                *budget = budget.saturating_sub(clean_key.len());
-                if clean_key.is_empty() {
-                    continue;
-                }
-                if let Some(clean_val) = sanitize_schema_value(val, depth.saturating_add(1), budget)
-                {
-                    out.insert(clean_key, clean_val);
-                }
-            }
-            Some(Value::Object(out))
-        }
-    }
 }
 
 fn sanitize_domain_list(domains: &[String]) -> Result<Vec<String>, ExaError> {

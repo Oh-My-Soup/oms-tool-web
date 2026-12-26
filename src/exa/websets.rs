@@ -9,7 +9,7 @@ use std::{
 };
 
 use oms_contracts::{CapabilitySpec, SecretHandleId};
-use oms_sdk::HttpCredentialBroker;
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -18,13 +18,13 @@ use crate::{
     exa::{
         error::{ExaError, encode_json_bounded, sanitize_and_scrub_url},
         normalize::{
-            ExaNormalizationLimits, NormalizedExaPayload, NormalizedExaWebset,
-            normalize_exa_payload, normalize_exa_webset,
+            ExaItemNormalizer, ExaNormalizationLimits, NormalizedExaPayload, NormalizedExaWebset,
+            normalize_exa_webset,
         },
         ssrf::ExaSsrfGuard,
         transport::{
             ExaAuth, ExaCallContext, ExaHttpRequest, ExaHttpTransport, ExaTransportLimits,
-            required_exa_capabilities,
+            required_exa_capabilities, verify_exa_capabilities,
         },
     },
     http::{HttpMethod, canonical_origin_str},
@@ -320,6 +320,20 @@ impl ExaWebsetsClient {
         )
     }
 
+    /// Verify fail-closed that `granted_capabilities` satisfies this client's required
+    /// `NetworkConnect(RedirectPolicy::DenyAll)` and `SecretUse` capabilities.
+    pub fn verify_capabilities(
+        &self,
+        granted_capabilities: &[CapabilitySpec],
+    ) -> Result<(), SdkError> {
+        verify_exa_capabilities(
+            granted_capabilities,
+            &self.config.base_url,
+            Some(&self.config.auth),
+            &self.config.secret_operation,
+        )
+    }
+
     /// Create a new `Webset` (`POST /websets`).
     pub async fn create_webset(
         &self,
@@ -587,7 +601,9 @@ impl ExaWebsetsClient {
             seen_cursors.insert(first_cursor.clone());
         }
 
-        let mut raw_items = Vec::new();
+        let mut normalizer =
+            ExaItemNormalizer::new(self.config.normalization_limits, request.max_total_items);
+        let mut items_seen: usize = 0;
         let mut pages_fetched: usize = 0;
 
         loop {
@@ -608,30 +624,23 @@ impl ExaWebsetsClient {
                     "Websets items page is missing `data` array",
                 ));
             };
-            let next_total = raw_items
-                .len()
+            items_seen = items_seen
                 .checked_add(entries.len())
                 .ok_or_else(|| ExaError::capacity_exceeded("webset item count overflow"))?;
-            if next_total > request.max_total_items {
+            if items_seen > request.max_total_items {
                 return Err(ExaError::capacity_exceeded(format!(
                     "Websets items exceeded max_total_items limit of {}",
                     request.max_total_items
                 )));
             }
-            raw_items.extend(entries.iter().cloned());
+            normalizer.push_raw_items(entries);
 
             match extract_next_cursor(&page)? {
                 None => {
-                    let combined = json!({ "data": raw_items });
-                    let mut norm_limits = self.config.normalization_limits.clamped();
-                    norm_limits.max_items = request
-                        .max_total_items
-                        .min(crate::exa::normalize::HARD_MAX_NORMALIZED_ITEMS);
-                    let payload = normalize_exa_payload(&combined, &norm_limits);
                     return Ok(ExaWebsetItemsResult {
                         webset_id: valid_id.to_owned(),
                         pages_fetched,
-                        payload,
+                        payload: normalizer.finish(),
                     });
                 }
                 Some(next_cursor) => {
@@ -710,6 +719,7 @@ impl ExaWebsetsClient {
             ),
         };
 
+        let accepted_ops = [self.config.secret_operation.as_str()];
         let response = self
             .transport
             .send(ExaHttpRequest {
@@ -718,7 +728,7 @@ impl ExaWebsetsClient {
                 headers,
                 body: body_bytes,
                 auth: Some(&self.config.auth),
-                required_operation: &self.config.secret_operation,
+                accepted_operations: &accepted_ops,
                 call_ctx,
                 timeout_ms_override,
             })

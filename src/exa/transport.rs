@@ -250,6 +250,23 @@ pub fn verify_exa_capabilities(
     auth: Option<&ExaAuth>,
     required_operation: &str,
 ) -> Result<(), SdkError> {
+    verify_exa_capabilities_for_operations(
+        granted_capabilities,
+        endpoint,
+        auth,
+        &[required_operation],
+    )
+}
+
+/// Verify fail-closed that `granted_capabilities` authorizes contacting `endpoint` with
+/// [`RedirectPolicy::DenyAll`] and (when `auth` is `Some`) matches at least one operation tag
+/// in `accepted_operations`.
+pub(super) fn verify_exa_capabilities_for_operations(
+    granted_capabilities: &[CapabilitySpec],
+    endpoint: &Url,
+    auth: Option<&ExaAuth>,
+    accepted_operations: &[&str],
+) -> Result<(), SdkError> {
     if granted_capabilities.is_empty() {
         return Err(SdkError::CapabilityDenied(
             "Exa request denied: granted_capabilities is empty (fail-closed)".to_owned(),
@@ -279,8 +296,12 @@ pub fn verify_exa_capabilities(
     }
 
     if let Some(exa_auth) = auth {
-        let trimmed_op = required_operation.trim();
-        if trimmed_op.is_empty() {
+        let valid_ops: Vec<&str> = accepted_operations
+            .iter()
+            .map(|op| op.trim())
+            .filter(|op| !op.is_empty())
+            .collect();
+        if valid_ops.is_empty() {
             return Err(SdkError::CapabilityDenied(
                 "Exa request denied: required SecretUse operation must not be empty".to_owned(),
             ));
@@ -293,14 +314,17 @@ pub fn verify_exa_capabilities(
             } => {
                 secret_handle == exa_auth.secret_handle()
                     && origins_match(destination_origin, endpoint)
-                    && operation.trim() == trimmed_op
+                    && valid_ops
+                        .iter()
+                        .any(|expected| operation.trim() == *expected)
             }
             _ => false,
         });
         if !has_secret_grant {
             return Err(SdkError::CapabilityDenied(format!(
-                "Exa request denied: missing SecretUse capability for handle `{}` targeting `{safe_origin}` (operation `{trimmed_op}`)",
-                exa_auth.secret_handle()
+                "Exa request denied: missing SecretUse capability for handle `{}` targeting `{safe_origin}` (operation `{}`)",
+                exa_auth.secret_handle(),
+                valid_ops.join("|")
             )));
         }
     }
@@ -315,7 +339,7 @@ pub(super) struct ExaHttpRequest<'a> {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub auth: Option<&'a ExaAuth>,
-    pub required_operation: &'a str,
+    pub accepted_operations: &'a [&'a str],
     pub call_ctx: ExaCallContext<'a>,
     pub timeout_ms_override: Option<u64>,
 }
@@ -403,11 +427,11 @@ impl ExaHttpTransport {
         request: ExaHttpRequest<'_>,
     ) -> Result<ExaHttpResponse, ExaError> {
         // 1. Fail closed on empty or insufficient granted_capabilities BEFORE any DNS or I/O.
-        verify_exa_capabilities(
+        verify_exa_capabilities_for_operations(
             request.call_ctx.granted_capabilities,
             &request.url,
             request.auth,
-            request.required_operation,
+            request.accepted_operations,
         )?;
 
         // 2. Enforce outbound request body and header caps before DNS resolution.

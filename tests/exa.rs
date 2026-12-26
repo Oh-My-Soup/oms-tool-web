@@ -15,11 +15,12 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     BranchId, CapabilitySpec, ContentBlock, HttpBrokerRequest, HttpBrokerResponse, LogicalCallId,
-    NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId, ToolInvocation, TurnId,
+    NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId, ToolInvocation, ToolProgressUpdate,
+    TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, EpochSnapshot, HttpCredentialBroker,
-    ProgressReporter, SdkError, Tool, ToolExecutionContext,
+    ProgressReporter, ProgressSink, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_web::{
     DnsResolver, EXA_MCP_SECRET_OPERATION, EXA_MCP_TOOL_ID, EXA_WEBSETS_SECRET_OPERATION,
@@ -28,11 +29,13 @@ use oms_tool_web::{
     ExaMcpSearchRequest, ExaMcpSearchType, ExaMcpTool, ExaNormalizationLimits, ExaPayloadKind,
     ExaSsrfGuard, ExaSsrfPolicy, ExaTransportLimits, ExaWebsetItemsRequest, ExaWebsetListRequest,
     ExaWebsetsClient, ExaWebsetsConfig, ExaWebsetsTool, FetchConfig, FetchTool, SafeHttpClient,
-    SearchFencingEpochs, SearchProviderChain, SearchProviderId, SearchQuery, SearchTransport,
-    SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver, WebSearchTool,
-    WebSearchToolConfig, WebToolError, build_rpc_server_with_exa, normalize_exa_payload,
-    verify_exa_capabilities,
+    SearchContext, SearchFencingEpochs, SearchProviderAdapter, SearchProviderChain,
+    SearchProviderId, SearchQuery, SearchResponse, SearchResultItem, SearchTransport, SsrfGuard,
+    SsrfPolicy, SsrfViolationKind, StaticDnsResolver, WebSearchTool, WebSearchToolConfig,
+    WebToolError, build_rpc_server_with_exa, normalize_exa_payload,
+    search::query::ParsedSearchQuery, verify_exa_capabilities,
 };
+use oms_wire::{WireError, proto::WireFaultCode};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -1507,4 +1510,434 @@ async fn exa_mcp_search_adapter_and_tools_wire_into_web_search_and_rpc_server() 
     let search_tool = Arc::new(WebSearchTool::new(chain, WebSearchToolConfig::default()));
     let _rpc_server =
         build_rpc_server_with_exa(fetch_tool, search_tool, Some(mcp_tool), Some(ws_tool));
+}
+
+struct CountingProgressSink {
+    events: AtomicUsize,
+}
+
+impl CountingProgressSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.events.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ProgressSink for CountingProgressSink {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.events.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StaticFallbackAdapter;
+
+#[async_trait]
+impl SearchProviderAdapter for StaticFallbackAdapter {
+    fn id(&self) -> SearchProviderId {
+        SearchProviderId::Brave
+    }
+
+    fn label(&self) -> &'static str {
+        "FallbackBrave"
+    }
+
+    fn endpoint_origin(&self) -> String {
+        "https://api.search.brave.com:443".to_owned()
+    }
+
+    async fn search(
+        &self,
+        _query: &SearchQuery,
+        _parsed: &ParsedSearchQuery,
+        _ctx: &SearchContext<'_>,
+    ) -> Result<SearchResponse, WebToolError> {
+        Ok(SearchResponse {
+            provider: SearchProviderId::Brave,
+            answer: Some("Fallback provider succeeded".to_owned()),
+            results: vec![SearchResultItem {
+                title: "Fallback Result".to_owned(),
+                url: "https://fallback.example.org/doc".to_owned(),
+                snippet: Some("Rotated cleanly after Exa MCP isError".to_owned()),
+                published_date: None,
+            }],
+            citations: Vec::new(),
+            related_questions: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn scrubbing_redacts_json_colon_percent_encoded_queries_pem_keys_wire_errors_and_preserves_long_tokens()
+ {
+    let pem_full = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenpayload\n-----END RSA PRIVATE KEY-----";
+    let pem_truncated = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwgg";
+
+    let raw_payload = json!({
+        "results": [{
+            "title": "https://docs.example.org/very/long/benign/continuous/path/segment/index.html?view=full&section=overview",
+            "url": "https://docs.example.org/page?exa%41piKey=raw_exa_99&api%5Fkey=raw_api_88&q=rust#access%5Ftoken=raw_frag_77",
+            "text": format!(
+                "{{\"access_token\": \"acc_secret_1\", \"client_secret\": \"csec_2\", \"secret\": \"sec_3\", \"token\": \"tok_4\"}} \\\"password\\\": \\\"pw_5\\\" sk_live_stripe1234 sk_test_stripe5678 xoxb-slack9999 glpat-gitlab8888 {pem_full} tail {pem_truncated}"
+            )
+        }]
+    });
+
+    let limits = ExaNormalizationLimits {
+        max_title_bytes: 48,
+        max_url_bytes: 256,
+        max_text_bytes: 1_024,
+        ..ExaNormalizationLimits::default()
+    };
+    let normalized = normalize_exa_payload(&raw_payload, &limits);
+    assert_eq!(normalized.items.len(), 1);
+    let item = &normalized.items[0];
+
+    // Long continuous benign title (> 2 * max_title_bytes) is truncated, NOT wiped to "Untitled".
+    assert_ne!(item.title, "Untitled");
+    assert!(item.title.starts_with("https://docs.example.org/"));
+    assert!(item.title.len() <= 48);
+
+    // Percent-encoded sensitive query/fragment keys are redacted while benign params survive.
+    let url = item.url.as_deref().unwrap();
+    assert!(url.contains("q=rust"));
+    assert!(url.contains("[REDACTED]"));
+
+    let serialized = serde_json::to_string(&normalized).unwrap();
+    for leaked in [
+        "raw_exa_99",
+        "raw_api_88",
+        "raw_frag_77",
+        "acc_secret_1",
+        "csec_2",
+        "sec_3",
+        "tok_4",
+        "pw_5",
+        "sk_live_stripe1234",
+        "sk_test_stripe5678",
+        "xoxb-slack9999",
+        "glpat-gitlab8888",
+        "MIIEowIBAAKCAQEAtokenpayload",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwgg",
+    ] {
+        assert!(
+            !serialized.contains(leaked),
+            "credential `{leaked}` leaked in normalized payload: {serialized}"
+        );
+    }
+
+    // JSON/colon secrets also scrub in HTTP error diagnostics and long benign tokens aren't wiped.
+    let http_err = ExaError::http_status(
+        401,
+        br#"{"access_token":"json_acc_99","client_secret":"json_csec_88","password":"json_pw_77"}"#,
+    );
+    let rendered = http_err.to_string();
+    assert!(!rendered.contains("json_acc_99"));
+    assert!(!rendered.contains("json_csec_88"));
+    assert!(!rendered.contains("json_pw_77"));
+    assert!(rendered.contains("[REDACTED]"));
+
+    let long_benign = format!("https://example.org/{}", "a".repeat(20_000));
+    let long_diag = oms_tool_web::exa::sanitize_and_scrub_diagnostic(&long_benign);
+    assert!(long_diag.starts_with("https://example.org/"));
+    assert!(long_diag.ends_with("..."));
+    assert!(long_diag.len() <= oms_tool_web::exa::MAX_ERROR_DIAGNOSTIC_BYTES);
+
+    // Broker Wire / ConnectionLost errors are sanitized and scrubbed while preserving variants.
+    let wire_err =
+        ExaError::from_broker_sdk_error(SdkError::ConnectionLost(WireError::ConnectionClosed(
+            "\x1b[31mclosed https://alice:secret_pw@mcp.exa.ai/?exaApiKey=wire_tok_1\x1b[0m"
+                .to_owned(),
+        )));
+    assert!(matches!(
+        wire_err,
+        ExaError::Sdk(SdkError::ConnectionLost(_))
+    ));
+    let wire_str = wire_err.to_string();
+    assert!(!wire_str.contains('\x1b'));
+    assert!(!wire_str.contains("secret_pw"));
+    assert!(!wire_str.contains("wire_tok_1"));
+
+    let remote_err = ExaError::from_broker_sdk_error(SdkError::Wire(WireError::RemoteFault {
+        code: WireFaultCode::InternalError,
+        message: "\x1b[2Jfailed with client_secret: fault_secret_42".to_owned(),
+    }));
+    assert!(matches!(remote_err, ExaError::Sdk(SdkError::Wire(_))));
+    assert!(!remote_err.to_string().contains('\x1b'));
+    assert!(!remote_err.to_string().contains("fault_secret_42"));
+}
+
+#[tokio::test]
+async fn mcp_tools_call_is_error_true_fails_closed_and_triggers_search_provider_chain_fallback() {
+    let handle = SecretHandleId::new("exa-is-error-key").unwrap();
+    let broker = RecordingPinnedBroker::new(Arc::new(|req, _pinned| {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let req_id = body["id"].as_str().unwrap().to_owned();
+        Ok(json_response(
+            200,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": "\x1b[31mUpstream quota exceeded\x1b[0m x-api-key: exa_leaked_key_999"
+                    }]
+                }
+            }),
+            &req.url,
+        ))
+    }));
+
+    let guard = ExaSsrfGuard::with_resolver(ExaSsrfPolicy::strict(), public_exa_resolver());
+    let client =
+        Arc::new(ExaMcpClient::new(ExaMcpConfig::new(handle).unwrap(), broker, guard).unwrap());
+    let grants = client.required_capabilities().unwrap();
+    let ctx = ExaCallContext::new(&grants, EpochSnapshot::default());
+
+    let err = client
+        .search(&ExaMcpSearchRequest::new("rust"), ctx)
+        .await
+        .unwrap_err();
+    match &err {
+        ExaError::ToolError { tool, message } => {
+            assert_eq!(tool, "web_search_exa");
+            assert!(!message.contains('\x1b'));
+            assert!(!message.contains("exa_leaked_key_999"));
+            assert!(message.contains("[REDACTED]"));
+        }
+        other => panic!("expected ExaError::ToolError, got {other:?}"),
+    }
+
+    // ExaMcpTool fails closed instead of returning Ok(ToolOutput { is_error: false }).
+    let tool = ExaMcpTool::new(Arc::clone(&client));
+    let tool_err = tool
+        .execute(
+            tool_invocation(
+                EXA_MCP_TOOL_ID,
+                json!({ "action": "search", "query": "rust" }),
+                grants.clone(),
+            ),
+            mock_tool_context(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(tool_err, SdkError::Internal(_)));
+
+    // SearchProviderChain rotates cleanly to the next provider on Exa MCP isError: true.
+    let exa_adapter = Arc::new(ExaMcpSearchAdapter::new(client, grants));
+    let fallback_adapter = Arc::new(StaticFallbackAdapter);
+    let http = Arc::new(SafeHttpClient::new(SsrfGuard::new(SsrfPolicy::strict())).unwrap());
+    let chain = SearchProviderChain::new(
+        vec![exa_adapter, fallback_adapter],
+        SearchTransport::keyless_only(http),
+    );
+    let report = chain
+        .execute(&SearchQuery::new("rust"), SearchFencingEpochs::default())
+        .await
+        .unwrap();
+    assert_eq!(report.response.provider, SearchProviderId::Brave);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].provider, SearchProviderId::Exa);
+    assert!(!report.failures[0].reason.contains("exa_leaked_key_999"));
+}
+
+#[tokio::test]
+async fn http_localhost_resolving_to_non_loopback_ip_is_rejected_even_under_loopback_test_opt_in() {
+    let poisoned_localhost = Arc::new(StaticDnsResolver::new().with_record(
+        "localhost",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    let guard =
+        ExaSsrfGuard::with_resolver(ExaSsrfPolicy::loopback_for_tests(), poisoned_localhost);
+
+    let plaintext_local_url = Url::parse("http://localhost:8080/mcp").unwrap();
+    assert!(matches!(
+        guard.validate_and_resolve(&plaintext_local_url).await,
+        Err(ExaError::SsrfBlocked { .. })
+    ));
+
+    let tls_local_url = Url::parse("https://localhost:8443/mcp").unwrap();
+    assert!(matches!(
+        guard.validate_and_resolve(&tls_local_url).await,
+        Err(ExaError::SsrfBlocked { .. })
+    ));
+}
+
+#[tokio::test]
+async fn websets_list_items_normalizes_incrementally_per_page_and_respects_normalization_max_items()
+{
+    let handle = SecretHandleId::new("exa-ws-norm-cap").unwrap();
+    let broker = RecordingPinnedBroker::new(Arc::new(|req, _pinned| {
+        let parsed = Url::parse(&req.url).unwrap();
+        let cursor = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "cursor")
+            .map(|(_, val)| val.into_owned());
+        let body = match cursor.as_deref() {
+            None => json!({
+                "data": [
+                    { "id": "i1", "title": "Item 1" },
+                    { "id": "i2", "title": "Item 2" },
+                    { "id": "i3", "title": "Item 3" }
+                ],
+                "hasMore": true,
+                "nextCursor": "p2"
+            }),
+            Some("p2") => json!({
+                "data": [
+                    { "id": "i4", "title": "Item 4" },
+                    { "id": "i5", "title": "Item 5" },
+                    { "id": "i6", "title": "Item 6" }
+                ],
+                "hasMore": false
+            }),
+            other => panic!("unexpected cursor: {other:?}"),
+        };
+        Ok(json_response(200, &body, &req.url))
+    }));
+
+    let guard = ExaSsrfGuard::with_resolver(ExaSsrfPolicy::strict(), public_exa_resolver());
+    let config = ExaWebsetsConfig::new(handle)
+        .unwrap()
+        .with_normalization_limits(ExaNormalizationLimits {
+            max_items: 3,
+            ..ExaNormalizationLimits::default()
+        });
+    let client = ExaWebsetsClient::new(config, broker, guard).unwrap();
+    let grants = client.required_capabilities().unwrap();
+    let ctx = ExaCallContext::new(&grants, EpochSnapshot::default());
+
+    let result = client
+        .list_items(
+            "ws_cap_test",
+            &ExaWebsetItemsRequest {
+                page_limit: 3,
+                max_pages: 4,
+                max_total_items: 10,
+                ..ExaWebsetItemsRequest::default()
+            },
+            ctx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.pages_fetched, 2);
+    assert_eq!(result.payload.items.len(), 3);
+    assert!(result.payload.truncated);
+    assert_eq!(result.payload.items[0].title, "Item 1");
+    assert_eq!(result.payload.items[2].title, "Item 3");
+}
+
+#[tokio::test]
+async fn web_search_tool_declared_capabilities_authorize_exa_mcp_adapter_and_denied_tool_emits_zero_progress()
+ {
+    let handle = SecretHandleId::new("exa-web-search-cap").unwrap();
+    let broker = RecordingPinnedBroker::new(Arc::new(|req, _pinned| {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let req_id = body["id"].as_str().unwrap().to_owned();
+        Ok(json_response(
+            200,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "results": [{
+                        "title": "Authorized via WebSearchTool descriptor",
+                        "url": "https://docs.example.org/websearch",
+                        "summary": "Worked with web_search:exa grant"
+                    }]
+                }
+            }),
+            &req.url,
+        ))
+    }));
+
+    let guard = ExaSsrfGuard::with_resolver(ExaSsrfPolicy::strict(), public_exa_resolver());
+    let mcp_client = Arc::new(
+        ExaMcpClient::new(
+            ExaMcpConfig::new(handle.clone()).unwrap(),
+            broker.clone(),
+            guard.clone(),
+        )
+        .unwrap(),
+    );
+
+    // Derive required_capabilities directly from WebSearchTool::descriptor() (`web_search:exa`).
+    let placeholder_adapter = Arc::new(ExaMcpSearchAdapter::new(
+        Arc::clone(&mcp_client),
+        Vec::new(),
+    ));
+    let http = Arc::new(SafeHttpClient::new(SsrfGuard::new(SsrfPolicy::strict())).unwrap());
+    let probe_chain = Arc::new(SearchProviderChain::new(
+        vec![placeholder_adapter],
+        SearchTransport::keyless_only(Arc::clone(&http)),
+    ));
+    let probe_tool = WebSearchTool::new(probe_chain, WebSearchToolConfig::default());
+    let web_search_grants = probe_tool.descriptor().required_capabilities;
+
+    let authorized_adapter = Arc::new(ExaMcpSearchAdapter::new(
+        Arc::clone(&mcp_client),
+        web_search_grants,
+    ));
+    let live_chain = SearchProviderChain::new(
+        vec![authorized_adapter],
+        SearchTransport::keyless_only(http),
+    );
+    let report = live_chain
+        .execute(
+            &SearchQuery::new("web search grant compatibility"),
+            SearchFencingEpochs::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.response.provider, SearchProviderId::Exa);
+    assert_eq!(report.response.results.len(), 1);
+    assert_eq!(
+        report.response.results[0].title,
+        "Authorized via WebSearchTool descriptor"
+    );
+
+    // Denied ExaMcpTool call emits ZERO progress frames.
+    let progress_sink = CountingProgressSink::new();
+    let mcp_tool = ExaMcpTool::new(mcp_client);
+    let denied_ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("no fs")),
+        progress: ProgressReporter::new(LogicalCallId::new(9), progress_sink.clone()),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+    let denied = mcp_tool
+        .execute(
+            tool_invocation(
+                EXA_MCP_TOOL_ID,
+                json!({ "action": "search", "query": "blocked" }),
+                Vec::new(),
+            ),
+            denied_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+    assert_eq!(progress_sink.count(), 0);
+
+    // ExaWebsetsTool input schema advertises enrichments and metadata matching Create input.
+    let ws_client = Arc::new(
+        ExaWebsetsClient::new(ExaWebsetsConfig::new(handle).unwrap(), broker, guard).unwrap(),
+    );
+    let ws_tool = ExaWebsetsTool::new(ws_client);
+    let props = ws_tool.descriptor().input_schema_json["properties"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(props.contains_key("enrichments"));
+    assert!(props.contains_key("metadata"));
 }

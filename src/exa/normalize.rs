@@ -514,6 +514,60 @@ pub fn normalize_exa_webset(
     })
 }
 
+/// Incremental per-page normalizer for paginated `Exa` `Websets` items (`CS-37`).
+///
+/// Normalizes each page immediately under a shared cumulative [`ByteBudget`] and item ceiling
+/// so raw upstream JSON pages are never retained across pagination hops.
+pub(super) struct ExaItemNormalizer {
+    bounds: ExaNormalizationLimits,
+    budget: ByteBudget,
+    items: Vec<NormalizedExaItem>,
+}
+
+impl ExaItemNormalizer {
+    /// Construct an incremental normalizer whose effective item cap is clamped to both
+    /// `limits.max_items` and `max_items`.
+    pub(super) fn new(limits: ExaNormalizationLimits, max_items: usize) -> Self {
+        let mut bounds = limits.clamped();
+        bounds.max_items = max_items.clamp(1, bounds.max_items);
+        let budget = ByteBudget::new(bounds.max_total_bytes);
+        Self {
+            bounds,
+            budget,
+            items: Vec::new(),
+        }
+    }
+
+    /// Normalize and append a single page of raw `Websets` item JSON entries under the shared
+    /// byte and item caps.
+    pub(super) fn push_raw_items(&mut self, raw_items: &[Value]) {
+        for raw in raw_items {
+            if self.items.len() >= self.bounds.max_items || self.budget.remaining() == 0 {
+                self.budget.mark_truncated();
+                break;
+            }
+            if let Some(item) = normalize_single_item(raw, &self.bounds, &mut self.budget) {
+                self.items.push(item);
+            }
+        }
+    }
+
+    /// Finalize into a bounded, terminal-sanitized, secret-scrubbed [`NormalizedExaPayload`].
+    pub(super) fn finish(self) -> NormalizedExaPayload {
+        NormalizedExaPayload {
+            kind: ExaPayloadKind::WebsetItems,
+            items: self.items,
+            text: None,
+            webset: None,
+            request_id: None,
+            search_time_secs: None,
+            cost_dollars: None,
+            truncated: self.budget.truncated,
+            total_bytes: self.budget.used,
+        }
+    }
+}
+
 /// Track remaining byte budget with checked arithmetic (`CS-37`).
 struct ByteBudget {
     limit: usize,

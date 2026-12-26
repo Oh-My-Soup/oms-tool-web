@@ -294,7 +294,8 @@ fn scrub_kv_segment(segment: &str, out: &mut String) {
         if let Some((key, value)) = pair.split_once('=') {
             out.push_str(key);
             out.push('=');
-            if is_sensitive_query_key(key) {
+            let decoded_key = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
+            if is_sensitive_query_key(&decoded_key) {
                 out.push_str(REDACTED_CREDENTIAL);
             } else {
                 out.push_str(&scrub_web_error_message(value));

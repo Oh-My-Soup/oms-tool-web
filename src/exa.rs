@@ -21,6 +21,7 @@
 //!   `UTF-8`-safe truncation on every normalized result and error diagnostic (`CS-55`).
 
 pub mod error;
+mod jsonrpc;
 pub mod mcp;
 pub mod normalize;
 pub mod ssrf;
@@ -36,10 +37,11 @@ pub use error::{
 pub use mcp::{
     DEFAULT_CODE_CONTEXT_TOKENS, DEFAULT_CONTENTS_MAX_CHARACTERS, EXA_MCP_DEFAULT_ENDPOINT,
     EXA_MCP_SECRET_OPERATION, EXA_MCP_TOOL_CODE_CONTEXT, EXA_MCP_TOOL_CONTENTS,
-    EXA_MCP_TOOL_WEB_SEARCH, ExaMcpClient, ExaMcpCodeContextRequest, ExaMcpConfig,
-    ExaMcpContentsRequest, ExaMcpSearchRequest, ExaMcpSearchType, ExaMcpToolInfo,
-    HARD_MAX_CODE_CONTEXT_TOKENS, HARD_MAX_CONTENTS_MAX_CHARACTERS, MAX_CONTENTS_URLS,
-    MAX_MCP_QUERY_BYTES, MAX_MCP_TOOLS, MAX_SSE_EVENTS,
+    EXA_MCP_TOOL_WEB_SEARCH, EXA_WEB_SEARCH_SECRET_OPERATION, ExaMcpClient,
+    ExaMcpCodeContextRequest, ExaMcpConfig, ExaMcpContentsRequest, ExaMcpSearchRequest,
+    ExaMcpSearchType, ExaMcpToolInfo, HARD_MAX_CODE_CONTEXT_TOKENS,
+    HARD_MAX_CONTENTS_MAX_CHARACTERS, MAX_CONTENTS_URLS, MAX_MCP_QUERY_BYTES, MAX_MCP_TOOLS,
+    MAX_SSE_EVENTS,
 };
 pub use normalize::{
     DEFAULT_MAX_HIGHLIGHT_BYTES, DEFAULT_MAX_HIGHLIGHTS_PER_ITEM, DEFAULT_MAX_NORMALIZED_ITEMS,

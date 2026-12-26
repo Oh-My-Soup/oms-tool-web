@@ -201,6 +201,7 @@ mod manifest_tests {
             "https://api.search.brave.com",
             "https://api.tavily.com",
             "https://api.exa.ai",
+            "https://mcp.exa.ai",
             "https://api.perplexity.ai",
             "https://kagi.com",
             "https://api.firecrawl.dev",

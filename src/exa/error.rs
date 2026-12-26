@@ -5,6 +5,8 @@ use std::io;
 
 use oms_provider_support::REDACTED_CREDENTIAL;
 use oms_sdk::{SdkError, sanitize_terminal_text};
+use oms_wire::WireError;
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use thiserror::Error;
 use url::Url;
@@ -21,10 +23,15 @@ pub const MAX_ERROR_SCAN_BYTES: usize = 16 * 1024;
 /// length so ordinary prose is never over-redacted.
 const EXA_SECRET_PREFIXES: &[(&[u8], usize)] = &[
     (b"sk-", 1),
+    (b"sk_live_", 4),
+    (b"sk_test_", 4),
     (b"AIza", 1),
     (b"ya29.", 1),
     (b"eyJ", 16),
     (b"xai-", 16),
+    (b"xoxb-", 4),
+    (b"xoxp-", 4),
+    (b"glpat-", 4),
     (b"tvly-", 1),
     (b"pplx-", 1),
     (b"fc-", 1),
@@ -123,6 +130,10 @@ pub enum ExaError {
     #[error("Exa JSON-RPC error {code}: {message}")]
     JsonRpc { code: i64, message: String },
 
+    /// Upstream `MCP` tool returned `isError: true` (scrubbed and terminal-sanitized).
+    #[error("Exa MCP tool `{tool}` returned error: {message}")]
+    ToolError { tool: String, message: String },
+
     /// Upstream response body violated `JSON-RPC 2.0`, `SSE`, or `Websets` contract invariants.
     #[error("malformed Exa response: {0}")]
     MalformedResponse(String),
@@ -179,6 +190,14 @@ impl ExaError {
         }
     }
 
+    /// Construct a scrubbed, terminal-sanitized `MCP` tool-level error (`isError: true`).
+    pub fn tool_error(tool: impl AsRef<str>, message: impl AsRef<str>) -> Self {
+        Self::ToolError {
+            tool: sanitize_and_scrub_diagnostic(tool.as_ref()),
+            message: sanitize_and_scrub_diagnostic(message.as_ref()),
+        }
+    }
+
     /// Construct a scrubbed, terminal-sanitized malformed response error.
     pub fn malformed_response(detail: impl AsRef<str>) -> Self {
         Self::MalformedResponse(sanitize_and_scrub_diagnostic(detail.as_ref()))
@@ -228,9 +247,11 @@ impl ExaError {
             SdkError::Internal(detail) => {
                 SdkError::Internal(sanitize_and_scrub_diagnostic(&detail))
             }
-            other @ (SdkError::Wire(_) | SdkError::ConnectionLost(_) | SdkError::Contract(_)) => {
-                other
+            SdkError::Wire(wire_err) => SdkError::Wire(sanitize_wire_error(wire_err)),
+            SdkError::ConnectionLost(wire_err) => {
+                SdkError::ConnectionLost(sanitize_wire_error(wire_err))
             }
+            SdkError::Contract(contract_err) => SdkError::Contract(contract_err),
         };
         Self::Sdk(clean)
     }
@@ -280,7 +301,9 @@ impl From<ExaError> for WebToolError {
             ExaError::MalformedResponse(detail) | ExaError::CapacityExceeded(detail) => {
                 Self::MalformedResponse(detail)
             }
-            ExaError::PaginationExhausted { .. } | ExaError::JsonRpc { .. } => {
+            ExaError::PaginationExhausted { .. }
+            | ExaError::JsonRpc { .. }
+            | ExaError::ToolError { .. } => {
                 Self::search_provider("exa_mcp", None, None, error.to_string())
             }
             ExaError::Sdk(sdk_err) => Self::Sdk(sdk_err),
@@ -382,16 +405,26 @@ fn token_safe_end(text: &str, max_bytes: usize) -> usize {
 /// Strip terminal escape/bidi sequences, scrub credentials, and bound diagnostic text to
 /// [`MAX_ERROR_DIAGNOSTIC_BYTES`] on a token-safe `UTF-8` boundary (`CS-54`, `CS-55`).
 pub fn sanitize_and_scrub_diagnostic(raw: &str) -> String {
-    let scan_end = token_safe_end(raw, MAX_ERROR_SCAN_BYTES);
-    let head = raw.get(..scan_end).unwrap_or_default();
+    let raw_scan_end = token_safe_end(raw, MAX_ERROR_SCAN_BYTES);
+    let (head, raw_was_cut) = if raw.len() <= MAX_ERROR_SCAN_BYTES {
+        (raw, false)
+    } else if raw_scan_end > 0 {
+        (raw.get(..raw_scan_end).unwrap_or_default(), true)
+    } else {
+        (truncate_utf8_boundary(raw, MAX_ERROR_SCAN_BYTES), true)
+    };
     let stripped = sanitize_terminal_text(head);
     let scrubbed = scrub_exa_secrets(&stripped);
     let clean = sanitize_terminal_text(&scrubbed);
     let out_end = token_safe_end(&clean, MAX_ERROR_DIAGNOSTIC_BYTES);
-    if scan_end < raw.len() || out_end < clean.len() {
-        let prefix = clean.get(..out_end).unwrap_or_default();
+    if raw_was_cut || clean.len() > MAX_ERROR_DIAGNOSTIC_BYTES {
         let trimmed_cap = MAX_ERROR_DIAGNOSTIC_BYTES.saturating_sub(3);
-        let final_head = truncate_utf8_boundary(prefix, trimmed_cap);
+        let safe_end = if out_end > 0 {
+            out_end.min(trimmed_cap)
+        } else {
+            trimmed_cap
+        };
+        let final_head = truncate_utf8_boundary(&clean, safe_end);
         format!("{final_head}...")
     } else {
         clean
@@ -406,13 +439,21 @@ pub fn sanitize_and_scrub_bounded(raw: &str, max_bytes: usize) -> (String, bool)
     if max_bytes == 0 {
         return (String::new(), !raw.is_empty());
     }
-    let scan_cap = max_bytes.saturating_mul(2).clamp(max_bytes, 256 * 1024);
-    let scan_end = token_safe_end(raw, scan_cap);
-    let head = raw.get(..scan_end).unwrap_or_default();
+    let scan_cap = max_bytes.saturating_mul(2).clamp(4_096, 256 * 1024);
+    let (head, scan_was_cut) = if raw.len() <= scan_cap {
+        (raw, false)
+    } else {
+        let safe_scan = token_safe_end(raw, scan_cap);
+        if safe_scan > 0 {
+            (raw.get(..safe_scan).unwrap_or_default(), true)
+        } else {
+            (truncate_utf8_boundary(raw, scan_cap), true)
+        }
+    };
     let stripped = sanitize_terminal_text(head);
     let scrubbed = scrub_exa_secrets(&stripped);
     let clean = sanitize_terminal_text(&scrubbed);
-    let was_cut = scan_end < raw.len() || clean.len() > max_bytes;
+    let was_cut = scan_was_cut || clean.len() > max_bytes;
     if clean.len() > max_bytes {
         let cut_end = token_safe_end(&clean, max_bytes);
         let bounded = if cut_end == 0 {
@@ -481,8 +522,8 @@ pub fn scrub_exa_secrets(input: &str) -> String {
         let at_prefix_boundary = prev.is_none_or(|byte| !byte.is_ascii_alphanumeric());
         let at_word_boundary = at_prefix_boundary && !matches!(prev, Some(b'_' | b'-'));
 
-        let mut secret = None;
-        if at_prefix_boundary {
+        let mut secret = match_pem_private_key_block(bytes, pos);
+        if secret.is_none() && at_prefix_boundary {
             secret = match_url_userinfo(bytes, pos);
         }
         if secret.is_none() && at_word_boundary {
@@ -518,7 +559,8 @@ fn scrub_url_kv_segment(segment: &str, out: &mut String) {
         if let Some((key, value)) = pair.split_once('=') {
             out.push_str(key);
             out.push('=');
-            if is_sensitive_url_query_key(key) {
+            let decoded_key = percent_decode_str(key).decode_utf8_lossy();
+            if is_sensitive_url_query_key(&decoded_key) {
                 out.push_str(REDACTED_CREDENTIAL);
             } else {
                 out.push_str(&scrub_exa_secrets(value));
@@ -527,6 +569,86 @@ fn scrub_url_kv_segment(segment: &str, out: &mut String) {
             out.push_str(&scrub_exa_secrets(pair));
         }
     }
+}
+
+fn sanitize_wire_error(err: WireError) -> WireError {
+    match err {
+        WireError::Decode(msg) => WireError::Decode(sanitize_and_scrub_diagnostic(&msg)),
+        WireError::Io(msg) => WireError::Io(sanitize_and_scrub_diagnostic(&msg)),
+        WireError::UnauthorizedRequestId { request_id, reason } => {
+            WireError::UnauthorizedRequestId {
+                request_id,
+                reason: sanitize_and_scrub_diagnostic(&reason),
+            }
+        }
+        WireError::Overload(msg) => WireError::Overload(sanitize_and_scrub_diagnostic(&msg)),
+        WireError::ProtocolViolation(msg) => {
+            WireError::ProtocolViolation(sanitize_and_scrub_diagnostic(&msg))
+        }
+        WireError::RemoteFault { code, message } => WireError::RemoteFault {
+            code,
+            message: sanitize_and_scrub_diagnostic(&message),
+        },
+        WireError::ConnectionClosed(msg) => {
+            WireError::ConnectionClosed(sanitize_and_scrub_diagnostic(&msg))
+        }
+        WireError::PayloadConversion(msg) => {
+            WireError::PayloadConversion(sanitize_and_scrub_diagnostic(&msg))
+        }
+        other => other,
+    }
+}
+
+fn match_pem_private_key_block(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    const BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY-----";
+    const END_PREFIX: &[u8] = b"-----END ";
+
+    let rest = bytes.get(start..)?;
+    if !starts_with_ignore_ascii_case(rest, BEGIN_PREFIX) {
+        return None;
+    }
+
+    let header_window_len = rest.len().min(96);
+    let header_window = rest.get(..header_window_len)?;
+    let begin_end_rel = find_subslice_ignore_ascii_case(header_window, PRIVATE_KEY_MARKER)?;
+    let body_start = start
+        .saturating_add(begin_end_rel)
+        .saturating_add(PRIVATE_KEY_MARKER.len());
+
+    // Scan forward for matching `-----END ... PRIVATE KEY-----`; if truncated before footer,
+    // redact through the end of the buffer so no private key bytes survive.
+    let mut scan = body_start;
+    while let Some(tail) = bytes.get(scan..) {
+        if starts_with_ignore_ascii_case(tail, END_PREFIX) {
+            let footer_window_len = tail.len().min(96);
+            if let Some(footer_window) = tail.get(..footer_window_len) {
+                if let Some(end_rel) =
+                    find_subslice_ignore_ascii_case(footer_window, PRIVATE_KEY_MARKER)
+                {
+                    let block_end = scan
+                        .saturating_add(end_rel)
+                        .saturating_add(PRIVATE_KEY_MARKER.len());
+                    return Some((start, block_end));
+                }
+            }
+        }
+        scan = scan.saturating_add(1);
+    }
+
+    Some((start, bytes.len()))
+}
+
+fn find_subslice_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let limit = haystack.len().saturating_sub(needle.len());
+    (0..=limit).find(|&idx| {
+        haystack
+            .get(idx..idx.saturating_add(needle.len()))
+            .is_some_and(|window| window.eq_ignore_ascii_case(needle))
+    })
 }
 
 fn is_secret_token_byte(byte: u8) -> bool {
@@ -634,9 +756,6 @@ fn match_named_secret(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         b"proxy-authorization",
         b"authorization",
         b"x-amz-security-token",
-    ];
-    const COOKIE_KEYS: &[&[u8]] = &[b"set-cookie", b"cookie"];
-    const EQ_ONLY_KEYS: &[&[u8]] = &[
         b"access_token",
         b"access-token",
         b"refresh_token",
@@ -645,15 +764,17 @@ fn match_named_secret(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         b"auth-token",
         b"client_secret",
         b"client-secret",
+        b"private_key",
+        b"private-key",
+        b"credential",
         b"password",
         b"passwd",
         b"pwd",
-        b"token",
         b"secret",
-        b"signature",
-        b"sig",
-        b"key",
+        b"token",
     ];
+    const COOKIE_KEYS: &[&[u8]] = &[b"set-cookie", b"cookie"];
+    const EQ_ONLY_KEYS: &[&[u8]] = &[b"signature", b"sig", b"key"];
 
     let rest = bytes.get(start..)?;
 

@@ -28,6 +28,7 @@ use crate::{
             ExaCreateWebsetRequest, ExaWebsetEnrichmentSpec, ExaWebsetItemsRequest,
             ExaWebsetListRequest, ExaWebsetsClient, HARD_MAX_WEBSET_CREATE_COUNT,
             HARD_MAX_WEBSET_PAGE_LIMIT, HARD_MAX_WEBSET_PAGES, HARD_MAX_WEBSET_TOTAL_ITEMS,
+            MAX_WEBSET_ENRICHMENTS, MAX_WEBSET_METADATA_ENTRIES,
         },
     },
     search::{
@@ -174,6 +175,9 @@ impl Tool for ExaMcpTool {
                     "invalid exa_mcp arguments: {err}"
                 )))
             })?;
+
+        self.client
+            .verify_capabilities(&invocation.granted_capabilities)?;
 
         let epochs = EpochSnapshot::from_invocation(&invocation);
         let call_ctx = ExaCallContext::new(&invocation.granted_capabilities, epochs);
@@ -393,6 +397,24 @@ impl Tool for ExaWebsetsTool {
                     "entity": { "type": "string" },
                     "criteria": { "type": "array", "items": { "type": "string" } },
                     "external_id": { "type": "string" },
+                    "enrichments": {
+                        "type": "array",
+                        "maxItems": MAX_WEBSET_ENRICHMENTS,
+                        "items": {
+                            "type": "object",
+                            "required": ["description"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "description": { "type": "string", "minLength": 1 },
+                                "format": { "type": "string" }
+                            }
+                        }
+                    },
+                    "metadata": {
+                        "type": "object",
+                        "maxProperties": MAX_WEBSET_METADATA_ENTRIES,
+                        "additionalProperties": { "type": "string" }
+                    },
                     "initial_cursor": { "type": "string" },
                     "page_limit": {
                         "type": "integer",
@@ -442,6 +464,9 @@ impl Tool for ExaWebsetsTool {
                     "invalid exa_websets arguments: {err}"
                 )))
             })?;
+
+        self.client
+            .verify_capabilities(&invocation.granted_capabilities)?;
 
         let epochs = EpochSnapshot::from_invocation(&invocation);
         let call_ctx = ExaCallContext::new(&invocation.granted_capabilities, epochs);
@@ -651,7 +676,7 @@ impl SearchProviderAdapter for ExaMcpSearchAdapter {
         let call_ctx = ExaCallContext::new(&self.granted_capabilities, ctx.epochs);
         let normalized = self
             .client
-            .search(&req, call_ctx)
+            .search_for_web_search(&req, call_ctx)
             .await
             .map_err(WebToolError::from)?;
         Ok(normalized.into_search_response())

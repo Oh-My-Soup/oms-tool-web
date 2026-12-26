@@ -281,6 +281,19 @@ impl ExaSsrfGuard {
             }
             Host::Domain(domain) => {
                 let resolved = self.resolve_and_validate_host(domain, port).await?;
+                if url.scheme() == "http" {
+                    for addr in &resolved {
+                        if !addr.ip().is_loopback() {
+                            return Err(ExaError::ssrf(
+                                SsrfViolationKind::DisallowedScheme,
+                                format!(
+                                    "plaintext `http://` host `{domain}` resolved to non-loopback address `{}`",
+                                    addr.ip()
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Ok(ValidatedEndpoint {
                     url: url.clone(),
                     host: normalize_hostname(domain),
@@ -344,6 +357,15 @@ impl ExaSsrfGuard {
                 ));
             }
             validate_exa_ip(addr.ip(), &resolved_ip_policy)?;
+            if normalized == "localhost" && !addr.ip().is_loopback() {
+                return Err(ExaError::ssrf(
+                    SsrfViolationKind::BlockedHostname,
+                    format!(
+                        "loopback hostname `{domain}` resolved to non-loopback address `{}`",
+                        addr.ip()
+                    ),
+                ));
+            }
         }
         Ok(bounded)
     }
