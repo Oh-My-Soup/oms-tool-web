@@ -20,6 +20,8 @@
 
 pub mod cookies;
 pub mod error;
+#[cfg(feature = "tool-web-exa")]
+pub mod exa;
 pub mod fetch_tool;
 pub mod html;
 pub mod http;
@@ -36,6 +38,19 @@ pub use cookies::{
     SessionCookieJar,
 };
 pub use error::{SsrfViolationKind, WebToolError};
+#[cfg(feature = "tool-web-exa")]
+pub use exa::{
+    EXA_MCP_DEFAULT_ENDPOINT, EXA_MCP_SECRET_OPERATION, EXA_MCP_TOOL_ID,
+    EXA_WEBSETS_DEFAULT_ENDPOINT, EXA_WEBSETS_SECRET_OPERATION, EXA_WEBSETS_TOOL_ID, ExaAuth,
+    ExaCallContext, ExaCreateWebsetRequest, ExaError, ExaHttpTransport, ExaMcpClient,
+    ExaMcpCodeContextRequest, ExaMcpConfig, ExaMcpContentsRequest, ExaMcpSearchAdapter,
+    ExaMcpSearchRequest, ExaMcpSearchType, ExaMcpTool, ExaMcpToolInfo, ExaNormalizationLimits,
+    ExaPayloadKind, ExaSsrfGuard, ExaSsrfPolicy, ExaTransportLimits, ExaWebsetEnrichmentSpec,
+    ExaWebsetItemsRequest, ExaWebsetItemsResult, ExaWebsetListRequest, ExaWebsetListResult,
+    ExaWebsetSearchSpec, ExaWebsetsClient, ExaWebsetsConfig, ExaWebsetsTool, NormalizedExaItem,
+    NormalizedExaPayload, NormalizedExaWebset, normalize_exa_payload, normalize_exa_webset,
+    required_exa_capabilities, verify_exa_capabilities,
+};
 pub use fetch_tool::{
     DEFAULT_MAX_LINES, DEFAULT_MAX_OUTPUT_BYTES, FETCH_TOOL_ID, FetchConfig, FetchDetails,
     FetchOutput, FetchTool, HARD_MAX_LINES, HARD_MAX_OUTPUT_BYTES,
@@ -126,6 +141,25 @@ pub fn build_rpc_server(
         .with_tool(search_tool)
 }
 
+/// Build a ready-to-serve [`RpcToolServer`] hosting `fetch`, `web_search`, and optional
+/// `exa_mcp` / `exa_websets` tools (feature `tool-web-exa`).
+#[cfg(feature = "tool-web-exa")]
+pub fn build_rpc_server_with_exa(
+    fetch_tool: Arc<FetchTool>,
+    search_tool: Arc<WebSearchTool>,
+    exa_mcp_tool: Option<Arc<ExaMcpTool>>,
+    exa_websets_tool: Option<Arc<ExaWebsetsTool>>,
+) -> RpcToolServer {
+    let mut server = build_rpc_server(fetch_tool, search_tool);
+    if let Some(mcp_tool) = exa_mcp_tool {
+        server = server.with_tool(mcp_tool);
+    }
+    if let Some(websets_tool) = exa_websets_tool {
+        server = server.with_tool(websets_tool);
+    }
+    server
+}
+
 #[cfg(test)]
 mod manifest_tests {
     use oms_contracts::{
@@ -167,6 +201,7 @@ mod manifest_tests {
             "https://api.search.brave.com",
             "https://api.tavily.com",
             "https://api.exa.ai",
+            "https://mcp.exa.ai",
             "https://api.perplexity.ai",
             "https://kagi.com",
             "https://api.firecrawl.dev",

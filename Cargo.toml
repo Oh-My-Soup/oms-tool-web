@@ -7,6 +7,10 @@ license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-tool-web"
 description = "SSRF-safe URL reader (fetch) and unified multi-provider web_search tools for OMS"
 
+[features]
+default = []
+tool-web-exa = []
+
 [dependencies]
 async-trait = "0.1"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
