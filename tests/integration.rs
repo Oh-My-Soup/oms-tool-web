@@ -1205,3 +1205,382 @@ async fn search_broker_rejects_stale_fencing_epochs_and_redacts_secrets_in_reque
 
     server.abort();
 }
+
+#[test]
+fn wide_truncated_html_table_stops_immediately_without_padding_remaining_rows() {
+    use oms_tool_web::{HtmlConversionMode, HtmlToMarkdownOptions, html_to_markdown};
+
+    // Verify normal ragged tables still pad trailing columns cleanly.
+    let ragged = "<html><body><main><table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td></tr></table></main></body></html>";
+    let converted_ragged = html_to_markdown(
+        ragged,
+        &HtmlToMarkdownOptions {
+            base_url: None,
+            mode: HtmlConversionMode::Full,
+            max_output_bytes: 1024,
+        },
+    );
+    assert!(!converted_ragged.truncated);
+    assert!(converted_ragged.markdown.contains("| A | B | C |"));
+    assert!(converted_ragged.markdown.contains("| --- | --- | --- |"));
+    assert!(converted_ragged.markdown.contains("| 1 |  |  |"));
+
+    // Pathological wide table (~130 KiB HTML, < MAX_DOM_NODES): 16,000 header columns +
+    // 8,300 1-cell rows must stop as soon as `max_output_bytes` is reached instead of
+    // padding and joining all 8,300 rows to 16,000 columns.
+    let mut html = String::with_capacity(140 * 1024);
+    html.push_str("<html><body><main><table><tr>");
+    for _ in 0..16_000 {
+        html.push_str("<th>c</th>");
+    }
+    html.push_str("</tr>");
+    for _ in 0..8_300 {
+        html.push_str("<tr><td>x</td></tr>");
+    }
+    html.push_str("</table></main></body></html>");
+
+    let start = std::time::Instant::now();
+    let converted = html_to_markdown(
+        &html,
+        &HtmlToMarkdownOptions {
+            base_url: None,
+            mode: HtmlConversionMode::Full,
+            max_output_bytes: 2_048,
+        },
+    );
+    assert!(converted.truncated);
+    assert!(converted.markdown.len() <= 2_048);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "wide truncated table took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn keyless_search_transport_resolves_dns_once_and_pins_resolved_addr() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use async_trait::async_trait;
+    use oms_tool_web::{
+        DnsResolver, HttpMethod, SearchHttpRequest, WebHttpClient, WebHttpResponse, WebToolError,
+    };
+
+    #[derive(Debug)]
+    struct CountingResolver {
+        calls: Arc<AtomicUsize>,
+        ip: IpAddr,
+    }
+
+    #[async_trait]
+    impl DnsResolver for CountingResolver {
+        async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, WebToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![SocketAddr::new(self.ip, port)])
+        }
+    }
+
+    struct CapturingClient {
+        pinned: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    }
+
+    #[async_trait]
+    impl WebHttpClient for CapturingClient {
+        async fn send(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebToolError> {
+            *self.pinned.lock().unwrap() = request.pinned_addrs;
+            Ok(WebHttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: b"{}".to_vec(),
+                truncated: false,
+            })
+        }
+    }
+
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let pinned_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let resolver = Arc::new(CountingResolver {
+        calls: Arc::clone(&dns_calls),
+        ip: pinned_ip,
+    });
+    let captured_pinned = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = Arc::new(CapturingClient {
+        pinned: Arc::clone(&captured_pinned),
+    });
+
+    let guard = SsrfGuard::with_resolver(SsrfPolicy::strict(), resolver);
+    let safe_http = Arc::new(SafeHttpClient::with_transport(guard, client));
+    let transport = SearchTransport::keyless_only(safe_http);
+
+    let reply = transport
+        .send(SearchHttpRequest {
+            method: HttpMethod::Get,
+            url: url::Url::parse("https://search.example.com/query").unwrap(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            secret: None,
+            timeout_ms: 5_000,
+            epochs: SearchFencingEpochs::default(),
+        })
+        .await
+        .expect("keyless search succeeds");
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        dns_calls.load(Ordering::SeqCst),
+        1,
+        "keyless SearchTransport::send must perform DNS resolution exactly once"
+    );
+    assert_eq!(
+        *captured_pinned.lock().unwrap(),
+        vec![SocketAddr::new(pinned_ip, 443)]
+    );
+}
+
+#[tokio::test]
+async fn brokered_search_transport_passes_validated_pinned_addrs_and_fails_closed_without_pinning()
+{
+    use std::{collections::BTreeMap, net::SocketAddr, sync::Mutex};
+
+    use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse};
+    use oms_sdk::{HttpCredentialBroker, SdkError};
+    use oms_tool_web::{DnsResolver, HttpMethod, SearchHttpRequest, SecretInjection};
+
+    #[derive(Debug)]
+    struct CountingMultiResolver {
+        calls: Arc<AtomicUsize>,
+        ips: Vec<IpAddr>,
+    }
+
+    #[async_trait]
+    impl DnsResolver for CountingMultiResolver {
+        async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, WebToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect())
+        }
+    }
+
+    struct RecordingPinnedBroker {
+        unpinned_calls: AtomicUsize,
+        pinned_calls: AtomicUsize,
+        captured: Mutex<Option<(HttpBrokerRequest, Vec<SocketAddr>)>>,
+    }
+
+    #[async_trait]
+    impl HttpCredentialBroker for RecordingPinnedBroker {
+        async fn execute_http(
+            &self,
+            _req: HttpBrokerRequest,
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+            Err(SdkError::Internal(
+                "brokered search must not invoke unpinned execute_http".to_owned(),
+            ))
+        }
+
+        async fn execute_http_pinned(
+            &self,
+            req: HttpBrokerRequest,
+            pinned_addrs: &[SocketAddr],
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            self.pinned_calls.fetch_add(1, Ordering::SeqCst);
+            let url = req.url.clone();
+            *self.captured.lock().unwrap() = Some((req, pinned_addrs.to_vec()));
+            Ok(HttpBrokerResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: br#"{"ok":true}"#.to_vec(),
+                final_url: url,
+                redirect_count: 0,
+            })
+        }
+    }
+
+    struct UnpinnedOnlyBroker {
+        unpinned_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HttpCredentialBroker for UnpinnedOnlyBroker {
+        async fn execute_http(
+            &self,
+            req: HttpBrokerRequest,
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpBrokerResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                final_url: req.url,
+                redirect_count: 0,
+            })
+        }
+    }
+
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let expected_ips = vec![
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)),
+    ];
+    let expected_addrs = vec![
+        SocketAddr::new(expected_ips[0], 443),
+        SocketAddr::new(expected_ips[1], 443),
+    ];
+    let resolver = Arc::new(CountingMultiResolver {
+        calls: Arc::clone(&dns_calls),
+        ips: expected_ips,
+    });
+    let guard = SsrfGuard::with_resolver(SsrfPolicy::strict(), resolver);
+    let safe_http = Arc::new(SafeHttpClient::new(guard).unwrap());
+
+    let handle = SecretHandleId::new("search-pinned-handle").unwrap();
+    let injection = SecretInjection::bearer(handle.clone());
+    let target_url = url::Url::parse("https://api.search.example/v1/search").unwrap();
+
+    // 1. A pinning-capable broker receives the exact SSRF-validated socket addresses.
+    let recording_broker = Arc::new(RecordingPinnedBroker {
+        unpinned_calls: AtomicUsize::new(0),
+        pinned_calls: AtomicUsize::new(0),
+        captured: Mutex::new(None),
+    });
+    let transport = SearchTransport::new(
+        Some(Arc::clone(&recording_broker) as Arc<dyn HttpCredentialBroker>),
+        Arc::clone(&safe_http),
+    );
+    let reply = transport
+        .send(SearchHttpRequest {
+            method: HttpMethod::Post,
+            url: target_url.clone(),
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: br#"{"query":"oms"}"#.to_vec(),
+            secret: Some(&injection),
+            timeout_ms: 5_000,
+            epochs: SearchFencingEpochs::default(),
+        })
+        .await
+        .expect("pinning-capable broker succeeds");
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recording_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(recording_broker.pinned_calls.load(Ordering::SeqCst), 1);
+    let (captured_req, captured_addrs) = recording_broker
+        .captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("captured broker request");
+    assert_eq!(captured_addrs, expected_addrs);
+    assert_eq!(captured_req.redirect_policy, RedirectPolicy::DenyAll);
+    assert_eq!(captured_req.secret_handle, Some(handle));
+
+    // 2. A broker that does not implement DNS pinning MUST fail closed without dialing unpinned.
+    let unpinned_broker = Arc::new(UnpinnedOnlyBroker {
+        unpinned_calls: AtomicUsize::new(0),
+    });
+    let unpinned_transport = SearchTransport::new(
+        Some(Arc::clone(&unpinned_broker) as Arc<dyn HttpCredentialBroker>),
+        safe_http,
+    );
+    let err = unpinned_transport
+        .send(SearchHttpRequest {
+            method: HttpMethod::Get,
+            url: target_url,
+            headers: Vec::new(),
+            body: Vec::new(),
+            secret: Some(&injection),
+            timeout_ms: 5_000,
+            epochs: SearchFencingEpochs::default(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WebToolError::Sdk(SdkError::CapabilityDenied(_))),
+        "expected CapabilityDenied when broker lacks DNS pinning, got {err:?}"
+    );
+    assert_eq!(unpinned_broker.unpinned_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scoped_broker_pins_domain_search_to_validated_loopback_addr_without_os_dns() {
+    use oms_tool_web::{HttpMethod, SearchHttpRequest, SecretInjection};
+
+    let raw_secret = "sk-pinned-domain-secret-1234";
+    let (loopback_url, server) =
+        spawn_mock_http_server(Arc::new(move |_method, path, headers, _body| {
+            assert_eq!(path, "/search");
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some(format!("Bearer {raw_secret}").as_str()),
+                "ScopedHttpCredentialBroker must inject credential on pinned request"
+            );
+            let host_header = headers.get("host").map_or_default(String::as_str);
+            assert!(
+                host_header.starts_with("search-pinned.invalid:"),
+                "Host header must preserve original domain, got {host_header:?}"
+            );
+            MockRouteReply {
+                status_line: "200 OK",
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: br#"{"pinned":true}"#.to_vec(),
+            }
+        }))
+        .await;
+
+    let port = url::Url::parse(&loopback_url)
+        .unwrap()
+        .port()
+        .expect("mock server port");
+    let pinned_origin = format!("http://search-pinned.invalid:{port}");
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let handle = SecretHandleId::new("pinned-domain-search").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                raw_secret,
+                vec![pinned_origin.clone()],
+                vec!["/search".to_owned()],
+            )
+            .unwrap()
+            .with_max_redirect_policy(RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    // `.invalid` never exists in OS DNS (RFC 2606), so reaching the local TCP server proves
+    // ScopedHttpCredentialBroker dialed the SSRF-validated pinned address directly.
+    let resolver = StaticDnsResolver::new().with_record(
+        "search-pinned.invalid",
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let guard = SsrfGuard::with_resolver(
+        SsrfPolicy::strict().with_loopback_allowed_for_tests(true),
+        Arc::new(resolver),
+    );
+    let safe_http = Arc::new(SafeHttpClient::new(guard).unwrap());
+    let transport = SearchTransport::with_scoped_broker(broker, safe_http);
+    let injection = SecretInjection::bearer(handle);
+
+    let reply = transport
+        .send(SearchHttpRequest {
+            method: HttpMethod::Get,
+            url: url::Url::parse(&format!("{pinned_origin}/search")).unwrap(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            secret: Some(&injection),
+            timeout_ms: 5_000,
+            epochs: SearchFencingEpochs::default(),
+        })
+        .await
+        .expect("pinned domain search succeeds without OS DNS");
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, br#"{"pinned":true}"#);
+
+    server.abort();
+}

@@ -7,17 +7,14 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
-use oms_contracts::{
-    CapabilityEpoch, CredentialScope, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
-    SecretHandleId,
-};
+use oms_contracts::{CredentialScope, HttpBrokerRequest, RedirectPolicy, SecretHandleId};
 use oms_provider_support::retry::{parse_retry_after, parse_retry_after_ms};
-use oms_sdk::{HttpCredentialBroker, SdkError};
+use oms_sdk::{EpochSnapshot, HttpCredentialBroker, SdkError};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 use url::Url;
 
 use crate::{
-    error::{WebToolError, scrub_url_for_display, scrub_web_raw_body_excerpt},
+    error::{SsrfViolationKind, WebToolError, scrub_url_for_display, scrub_web_raw_body_excerpt},
     http::{FetchRedirectPolicy, HttpMethod, SafeHttpClient, redact_headers_for_debug},
     search::SearchRecency,
     ssrf::SsrfGuard,
@@ -27,22 +24,7 @@ use crate::{
 pub const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fencing epochs propagated from a tool invocation into [`HttpBrokerRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchFencingEpochs {
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-impl Default for SearchFencingEpochs {
-    fn default() -> Self {
-        Self {
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
-        }
-    }
-}
+pub type SearchFencingEpochs = EpochSnapshot;
 
 /// Credential injection descriptor referencing an opaque [`SecretHandleId`] (`R19`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +113,9 @@ impl SearchHttpReply {
 /// Unified transport supplied to every [`crate::search::SearchProviderAdapter`].
 ///
 /// - Requests carrying a [`SecretInjection`] (`SecretHandleId`) MUST go through
-///   [`HttpCredentialBroker`] (fail closed if no broker is attached).
+///   [`HttpCredentialBroker::execute_http_pinned`] with the validated socket addresses from
+///   [`SsrfGuard`] (fail closed if no broker is attached or the broker does not support DNS
+///   pinning).
 /// - Every outbound URL is validated through [`SsrfGuard`] BEFORE leaving the process.
 /// - Keyless requests (e.g. `DuckDuckGo` HTML/Lite or unauthenticated `SearXNG`) use
 ///   [`SafeHttpClient`] (with SSRF + redirect guards and injectable [`crate::http::WebHttpClient`]).
@@ -212,8 +196,9 @@ impl SearchTransport {
         self.http.guard()
     }
 
-    /// Execute an outbound search HTTP request, enforcing SSRF validation and brokered
-    /// [`SecretHandleId`] injection when `request.secret` is `Some(_)`.
+    /// Execute an outbound search HTTP request, enforcing SSRF validation, DNS pinning via
+    /// [`HttpCredentialBroker::execute_http_pinned`], and brokered [`SecretHandleId`] injection
+    /// when `request.secret` is `Some(_)`.
     pub async fn send(
         &self,
         request: SearchHttpRequest<'_>,
@@ -230,21 +215,31 @@ impl SearchTransport {
 
         let effective_timeout = Duration::from_millis(timeout_ms.max(1));
 
-        // Always enforce SSRF + DNS checks with a strict timeout before dispatching
-        // (even for custom SearXNG/Firecrawl endpoints).
-        let _validated = tokio::time::timeout(
-            effective_timeout,
-            self.http.guard().validate_and_resolve(&url),
-        )
-        .await
-        .map_err(|_| {
-            WebToolError::TimedOut(format!(
-                "search DNS resolution timed out after {}ms",
-                effective_timeout.as_millis()
-            ))
-        })??;
-
         if let Some(injection) = secret {
+            // Always enforce SSRF + DNS checks with a strict timeout before dispatching
+            // (even for custom SearXNG/Firecrawl endpoints).
+            let validated = tokio::time::timeout(
+                effective_timeout,
+                self.http.guard().validate_and_resolve(&url),
+            )
+            .await
+            .map_err(|_| {
+                WebToolError::TimedOut(format!(
+                    "search DNS resolution timed out after {}ms",
+                    effective_timeout.as_millis()
+                ))
+            })??;
+
+            if validated.pinned_addrs.is_empty() {
+                return Err(WebToolError::ssrf(
+                    SsrfViolationKind::DnsResolutionFailed,
+                    format!(
+                        "SSRF guard produced no pinned addresses for `{}`",
+                        validated.host
+                    ),
+                ));
+            }
+
             let broker = self.broker.as_ref().ok_or_else(|| {
                 WebToolError::Sdk(SdkError::CapabilityDenied(format!(
                     "credential broker required for secret handle `{}`",
@@ -273,13 +268,14 @@ impl SearchTransport {
                 capability_epoch: epochs.capability_epoch,
             };
 
-            let resp = broker.execute_http(broker_req).await?;
+            let resp = broker
+                .execute_http_pinned(broker_req, &validated.pinned_addrs)
+                .await?;
             if resp.body.len() > MAX_SEARCH_RESPONSE_BYTES {
                 return Err(WebToolError::MalformedResponse(format!(
                     "search response exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
                 )));
             }
-
             let resp_headers = resp.headers.into_iter().collect();
             return Ok(SearchHttpReply {
                 status: resp.status,
@@ -406,6 +402,8 @@ pub(super) fn parse_base_url(raw: &str, provider: &str) -> Result<Url, WebToolEr
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use async_trait::async_trait;
     use oms_contracts::HttpBrokerResponse;
 
@@ -428,6 +426,14 @@ mod tests {
                 final_url: req.url,
                 redirect_count: 0,
             })
+        }
+
+        async fn execute_http_pinned(
+            &self,
+            req: HttpBrokerRequest,
+            _pinned_addrs: &[SocketAddr],
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            self.execute_http(req).await
         }
     }
 

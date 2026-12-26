@@ -7,16 +7,14 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, NetworkProtocol, RedirectPolicy,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
     error::scrub_web_error_message,
-    extract_fencing_epochs,
     search::{
         DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, HARD_MAX_SEARCH_RESULTS,
         SearchExecutionReport, SearchProviderChain, SearchProviderId, SearchQuery, SearchRecency,
-        adapters::SearchFencingEpochs,
     },
 };
 
@@ -233,12 +231,7 @@ impl Tool for WebSearchTool {
             }
         };
 
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
-        let epochs = SearchFencingEpochs {
-            lease_epoch,
-            policy_epoch,
-            capability_epoch,
-        };
+        let epochs = EpochSnapshot::from_invocation(&invocation);
 
         let mut search_query = SearchQuery::new(input.query)
             .with_include_domains(input.include_domains)
